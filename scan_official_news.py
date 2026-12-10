@@ -399,6 +399,37 @@ def validate_state(state: Any) -> None:
     if len(state["seen"]) != len(set(state["seen"])):
         raise MonitorError("官網去重紀錄有重複識別碼，已停止。")
     validate_backfill_history(state)
+    updates = state.get("forum_updates", {})
+    if not isinstance(updates, dict):
+        raise MonitorError("論壇修訂回執格式錯誤，保留原紀錄。")
+    for key, record in updates.items():
+        try:
+            if not ID_PATTERN.fullmatch(key) or not isinstance(record, dict):
+                raise ValueError
+            if not isinstance(record["revision"], str) or not re.fullmatch(r"[a-z0-9-]{1,80}", record["revision"]):
+                raise ValueError
+            if official_url(record["url"], SOURCE_URL, article=True) != record["url"]:
+                raise ValueError
+            if key != hashlib.sha256((record["revision"] + ":" + record["url"]).encode()).hexdigest()[:32]:
+                raise ValueError
+            if not all(re.fullmatch(r"[0-9]{17,20}", str(record["pvp_message"].get(f, "")))
+                       for f in ["guild_id", "thread_id", "message_id"]):
+                raise ValueError
+            if not isinstance(record.get("complete", False), bool):
+                raise ValueError
+            if not record.get("complete"):
+                item = Article(**record["article"])
+                if item.url != record["url"] or record["routing"].get("version") != 2 or not isinstance(record["routing"]["excerpt"], str) or len(record["routing"]["excerpt"]) > 24000:
+                    raise ValueError
+            ids = record.get("pvp_part_ids", [])
+            if not isinstance(ids, list) or len(ids) > 20 or any(not re.fullmatch(r"[0-9]{17,20}", str(i)) for i in ids):
+                raise ValueError
+            if not ids or ids[0] != record["pvp_message"]["message_id"] or len(set(ids)) != len(ids):
+                raise ValueError
+            if "pvp_part_sending" in record and (type(record["pvp_part_sending"]) is not int or record["pvp_part_sending"] != len(ids)):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, MonitorError):
+            raise MonitorError("論壇修訂回執無法驗證，未重送或重建貼文。") from None
     for key, entry in state["pending"].items():
         try:
             if not ID_PATTERN.fullmatch(key) or key in state["seen"] or key in state.get("pvp_history",{}) or not isinstance(entry, dict):
@@ -425,9 +456,9 @@ def validate_state(state: Any) -> None:
                 raise ValueError
             if "routing" in entry:
                 routing = entry["routing"]
-                if (not isinstance(routing, dict) or routing.get("version") != 1 or
+                if (not isinstance(routing, dict) or routing.get("version") not in {1, 2} or
                         routing.get("kind") not in {"news", "balance", "sections"} or
-                        not isinstance(routing.get("excerpt"), str) or len(routing["excerpt"]) > 6400):
+                        not isinstance(routing.get("excerpt"), str) or len(routing["excerpt"]) > (6400 if routing.get("version") == 1 else 24000)):
                     raise ValueError
                 if routing["kind"] == "sections" and not routing["excerpt"]:
                     raise ValueError
@@ -436,6 +467,11 @@ def validate_state(state: Any) -> None:
             if "pvp_message" in entry:
                 if not isinstance(entry["pvp_message"],dict) or not all(re.fullmatch(r"[0-9]{17,20}",str(entry["pvp_message"].get(field,""))) for field in ["guild_id","thread_id","message_id"]):
                     raise ValueError
+            if "pvp_part_ids" in entry and (not isinstance(entry["pvp_part_ids"], list) or
+                    len(entry["pvp_part_ids"]) > 20 or any(not re.fullmatch(r"[0-9]{17,20}", str(i)) for i in entry["pvp_part_ids"])):
+                raise ValueError
+            if "pvp_part_sending" in entry and (type(entry["pvp_part_sending"]) is not int or not 1 <= entry["pvp_part_sending"] <= 19):
+                raise ValueError
             if "pvp_sending" in entry and ("routing" not in entry or
                     not isinstance(entry["pvp_sending"], str) or
                     not ID_PATTERN.fullmatch(entry["pvp_sending"])):
@@ -498,7 +534,7 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
             else:
                 if pending[key]["article"]["url"] != entry["article"]["url"]:
                     raise MonitorError("官網待發紀錄的網址識別衝突，已停止並保留原紀錄。")
-                for field in ["routing", "pvp_sending", "pvp_message", "backfill_request"]:
+                for field in ["routing", "pvp_sending", "pvp_message", "backfill_request", "pvp_part_ids", "pvp_part_sending"]:
                     if field in entry:
                         if field in pending[key] and pending[key][field] != entry[field]:
                             raise MonitorError("官網分流快照或待確認傳送有衝突，已保留原紀錄。")
@@ -514,6 +550,18 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
               "seen": sorted(seen), "pending": pending}
     if history:
         merged["pvp_history"] = history
+    updates = {}
+    for state in states:
+        for key, record in state.get("forum_updates", {}).items():
+            if key in updates and updates[key] != record:
+                if record.get("complete") and not updates[key].get("complete"):
+                    updates[key] = copy.deepcopy(record)
+                elif not updates[key].get("complete") or record.get("complete"):
+                    raise MonitorError("論壇修訂回執有衝突，保留原紀錄。")
+            else:
+                updates[key] = copy.deepcopy(record)
+    if updates:
+        merged["forum_updates"] = updates
     encode_state(merged)  # Check format and capacity before any Issue is changed.
     return merged
 
@@ -786,24 +834,84 @@ def balance_title(title: str) -> bool:
     return "流派平衡調整公告" in re.sub(r"\s+", "", title)
 
 
+def combat_heading(text: str) -> bool:
+    """Route explicit combat chapters, including PvE, without guessing from prose."""
+    return (len(text) <= 55 and
+            bool(re.search(r"流派|武學|奇術|基礎體驗|戰鬥|止戈|覺障林|百業戰|\bPv[EP]\b|副本", text, re.I)) and
+            bool(re.search(r"優化|最佳化|改善|改良|提升|調整|修復|修正|平衡|更新", text)))
+
+
+def extract_combat_sections(html: str, *, dedicated: bool = False,
+                            within_heading: str = "") -> str:
+    parser = ArticleBodyParser()
+    parser.feed(html)
+    parser.close()
+    parser.flush()
+    blocks = parser.blocks
+    if not parser.found or not blocks:
+        raise MonitorError("公告內文未能完整解析，保留待分流紀錄。")
+    if within_heading:
+        normalize = lambda t: re.sub(r"\s+", "", t).replace("(", "（").replace(")", "）")
+        matches = [i for i, b in enumerate(blocks)
+                   if heading_level(b) and normalize(b.text) == normalize(within_heading)]
+        if len(matches) != 1:
+            raise MonitorError("指定日期的公告章節無法唯一確認，未混用其他日期內容。")
+        start = matches[0]
+        level = heading_level(blocks[start])
+        end = next((i for i in range(start + 1, len(blocks))
+                    if blocks[i].level and blocks[i].level <= level), len(blocks))
+        blocks = blocks[start + 1:end]
+    selected = []
+    index = 0
+    while index < len(blocks):
+        block = blocks[index]
+        level = heading_level(block)
+        if dedicated:
+            selected.append(block)
+            index += 1
+        elif level and combat_heading(block.text):
+            selected.append(block)
+            index += 1
+            while index < len(blocks):
+                following = blocks[index]
+                boundary = heading_level(following)
+                if boundary and boundary <= level:
+                    break
+                selected.append(following)
+                index += 1
+        else:
+            index += 1
+    lines = []
+    for block in selected:
+        level = heading_level(block)
+        # Discord renders real heading sizes in message content. Embeds only
+        # contain the source/date card; article sections stay in message content.
+        prefix = ("## " if level <= 5 else "### ") if level else ""
+        lines.append(prefix + ("**" + block.text + "**" if level else block.text))
+    body = "\n\n".join(lines)
+    if len(body.encode("utf-16-le")) // 2 > 24000:
+        raise MonitorError("流派與戰鬥章節超出單篇整理上限，已保留待人工核對。")
+    return body
+
+
 def route_article(http: HTTPClient, article: Article, *, within_heading: str = "") -> dict[str, Any]:
     dedicated = balance_title(article.title)
     if "/jm/activity/" in article.url and not dedicated:
-        return {"version": 1, "kind": "news", "excerpt": ""}
+        return {"version": 2, "kind": "news", "excerpt": ""}
     # Only pending/new articles reach this function. Previously seen history is
     # not downloaded again or backfilled into the new forum.
     try:
         raw = http.request(article.url, "官網")
-        excerpt = extract_pvp_sections(raw.decode("utf-8-sig"),within_heading=within_heading)
+        excerpt = extract_combat_sections(raw.decode("utf-8-sig"), dedicated=dedicated,
+                                          within_heading=within_heading)
     except (MonitorError, UnicodeError):
         if not dedicated or within_heading:
-            raise MonitorError("一般公告內文暫時無法核對指定止戈章節，保留待分流紀錄。") from None
+            raise MonitorError("一般公告內文暫時無法核對流派與戰鬥章節，保留待分流紀錄。") from None
         # The exact title alone is sufficient to route a dedicated announcement.
         # An unavailable body must never produce an invented PvP summary.
         print("::warning::流派平衡公告內文暫時無法擷取，本次只提供官方完整公告連結。")
         excerpt = ""
-    excerpt = clip(excerpt, 3200)
-    return {"version": 1, "kind": "balance" if dedicated else "sections" if excerpt else "news",
+    return {"version": 2, "kind": "balance" if dedicated else "sections" if excerpt else "news",
             "excerpt": excerpt}
 
 
@@ -832,7 +940,7 @@ def pvp_target(http: HTTPClient, value: str) -> dict[str, str] | None:
             "guild": info["guild_id"], "channel": info["channel_id"], "webhook_id": info["id"]}
 
 
-def pvp_payload(article: Article, routing: dict[str, Any], *, test: bool = False) -> dict[str, Any]:
+def legacy_pvp_payload(article: Article, routing: dict[str, Any], *, test: bool = False) -> dict[str, Any]:
     dedicated = routing["kind"] == "balance"
     excerpt = routing["excerpt"]
     description = ("完整流派平衡公告，適用範圍依官方各段說明。" if dedicated else
@@ -858,10 +966,142 @@ def pvp_payload(article: Article, routing: dict[str, Any], *, test: bool = False
     return payload
 
 
+def forum_chunks(article: Article, routing: dict[str, Any]) -> list[str]:
+    if routing.get("version", 1) == 1:
+        return [legacy_pvp_payload(article, routing)["content"]]
+    intro = "⚔️ **台港澳官方流派與戰鬥調整**\n\n"
+    body = routing["excerpt"] or "請開啟下方官方原文，查看完整調整內容。"
+    chunks = []
+    current = intro
+    paragraphs = body.split("\n\n")
+    # Keep each heading with its first paragraph whenever they fit together.
+    groups = []
+    for paragraph in paragraphs:
+        if groups and groups[-1].startswith("#") and "\n\n" not in groups[-1]:
+            groups[-1] += "\n\n" + paragraph
+        else:
+            groups.append(paragraph)
+    for group in groups:
+        while len(group.encode("utf-16-le")) // 2 > 1850:
+            piece = clip(group, 1850)[:-1]
+            split = max(piece.rfind("。") + 1, piece.rfind("\n") + 1)
+            if split < len(piece) // 2:
+                split = len(piece)
+            paragraphs_piece, group = piece[:split], group[split:]
+            if current.strip():
+                chunks.append(current.strip())
+            chunks.append(paragraphs_piece)
+            current = ""
+        candidate = current + ("\n\n" if current and not current.endswith("\n\n") else "") + group
+        if len(candidate.encode("utf-16-le")) // 2 > 1850:
+            chunks.append(current.strip())
+            current = group
+        else:
+            current = candidate
+    if current.strip():
+        chunks.append(current.strip())
+    if len(chunks) > 20:
+        raise MonitorError("公告整理段數超出上限，保留原文待核對。")
+    return chunks
+
+
+def forum_title(article: Article, routing: dict[str, Any]) -> str:
+    if balance_title(article.title):
+        return article.title
+    version = re.search(r"(\d+(?:\.\d+)?)版本", article.title)
+    day = routing.get("section_date", "")
+    if version and day:
+        parsed = date.fromisoformat(day)
+        return f"{parsed.month}月{parsed.day}日{version[1]}版本流派平衡調整公告"
+    return article.title + "｜流派與戰鬥調整"
+
+
+def pvp_payload(article: Article, routing: dict[str, Any], *, test: bool = False) -> dict[str, Any]:
+    if routing.get("version", 1) == 1:
+        return legacy_pvp_payload(article, routing, test=test)
+    payload = discord_payload(article)
+    payload["username"] = "燕雲茶館｜流派情報"
+    payload["thread_name"] = clip(("【測試】" if test else "") + forum_title(article, routing), 100)
+    payload["content"] = forum_chunks(article, routing)[0]
+    if test:
+        payload["content"] = "🧪 **論壇格式測試**\n\n" + payload["content"]
+    embed = payload["embeds"][0]
+    embed["title"] = clip(forum_title(article, routing), 256)
+    embed["description"] = "[閱讀官方完整公告](" + article.url + ")"
+    embed["color"] = 0x55734C
+    embed["footer"] = {"text": "台港澳官方網站｜流派、PvE 與 PvP 調整"}
+    if routing.get("section_date"):
+        embed["fields"][0] = {"name": "本次調整日期", "value": routing["section_date"].replace("-", "/"), "inline": True}
+    return payload
+
+
+def forum_bot_settings(http: HTTPClient, target: dict[str, Any], token: str) -> None:
+    """Use an existing bot only to read forum tags and edit thread metadata."""
+    config_path = Path(__file__).with_name("official-forum-settings.json")
+    if config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        tag = config.get("channels", {}).get(target["channel"], {}).get("更新情報")
+        if tag:
+            if not re.fullmatch(r"[0-9]{17,20}", str(tag)):
+                raise MonitorError("更新情報標籤 ID 格式錯誤。")
+            target["tags"] = [tag]
+    if not token:
+        print("::notice::未提供論壇 Bot 權杖；可更新訊息內文，論壇標題編輯須由管理員操作。")
+        return
+    headers = {"Authorization": "Bot " + token}
+    channel = http.json("https://discord.com/api/v10/channels/" + target["channel"], "Discord", headers=headers)
+    if channel.get("id") != target["channel"] or channel.get("guild_id") != target["guild"] or channel.get("type") != 15:
+        raise MonitorError("Bot 讀取到的論壇與 Webhook 不符，未套用標籤。")
+    tags = [t["id"] for t in channel.get("available_tags", []) if t.get("name", "").strip() == "更新情報"]
+    if len(tags) != 1 or not re.fullmatch(r"[0-9]{17,20}", str(tags[0])):
+        raise MonitorError("論壇找不到唯一的「更新情報」標籤，未自動建立或猜測標籤。")
+    target["tags"] = tags
+    target["bot_headers"] = headers
+    print("已讀取論壇「更新情報」標籤 ID：" + tags[0])
+
+
+def webhook_message_url(target: dict[str, Any], thread: str, message_id: str) -> str:
+    return target["url"].split("?")[0] + "/messages/" + message_id + "?thread_id=" + thread
+
+
+def send_forum_parts(http: HTTPClient, target: dict[str, Any], article: Article,
+                     routing: dict[str, Any], entry: dict[str, Any], save) -> None:
+    chunks = forum_chunks(article, routing)
+    post = entry["pvp_message"]
+    ids = entry.setdefault("pvp_part_ids", [post["message_id"]])
+    for index in range(len(ids), len(chunks)):
+        if entry.get("pvp_part_sending") is not None:
+            raise MonitorError("論壇有一段傳送結果尚待核對，未重複發送。")
+        entry["pvp_part_sending"] = index
+        try:
+            save()
+        except MonitorError:
+            del entry["pvp_part_sending"]
+            raise
+        try:
+            url = target["url"] + "&thread_id=" + post["thread_id"]
+            result = http.json(url, "Discord", method="POST", payload={
+                "username": "燕雲茶館｜流派情報", "content": chunks[index],
+                "allowed_mentions": {"parse": []}, "flags": 4096})
+            if (not isinstance(result, dict) or result.get("channel_id") != post["thread_id"] or
+                    not re.fullmatch(r"[0-9]{17,20}", str(result.get("id", "")))):
+                raise MonitorError("論壇段落發送結果尚未確認，未重送。")
+        except HTTPRequestError as exc:
+            if exc.status in {400, 401, 403, 404, 405, 413, 415, 429}:
+                del entry["pvp_part_sending"]
+                save()
+            raise
+        ids.append(result["id"])
+        del entry["pvp_part_sending"]
+        save()
+
+
 def send_pvp(http: HTTPClient, target: dict[str, str], article: Article,
              routing: dict[str, Any], *, test: bool = False) -> dict[str, Any]:
-    result = http.json(target["url"], "Discord", method="POST",
-                       payload=pvp_payload(article, routing, test=test))
+    payload = pvp_payload(article, routing, test=test)
+    if target.get("tags"):
+        payload["applied_tags"] = target["tags"]
+    result = http.json(target["url"], "Discord", method="POST", payload=payload)
     if (not isinstance(result, dict) or
             not re.fullmatch(r"[0-9]{17,20}", str(result.get("id", ""))) or
             not re.fullmatch(r"[0-9]{17,20}", str(result.get("channel_id", ""))) or
@@ -871,7 +1111,8 @@ def send_pvp(http: HTTPClient, target: dict[str, str], article: Article,
 
 
 def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[str, Any] | None,
-                 webhooks: list[str], send, *, route=None, forum=None, send_forum=None) -> str:
+                 webhooks: list[str], send, *, route=None, forum=None, send_forum=None,
+                 finish_forum=None) -> str:
     """Use one durable queue; record news and forum receipts independently."""
     if not articles or not webhooks:
         raise MonitorError("官網清單或一般公告 Webhook 為空，未修改紀錄。")
@@ -930,7 +1171,7 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
                         raise
                     try:
                         result = send_forum(forum, article, routing)
-                        if entry.get("backfill_request"):
+                        if entry.get("backfill_request") or routing.get("version") == 2:
                             if not isinstance(result,dict) or not all(re.fullmatch(r"[0-9]{17,20}",str(result.get(field,""))) for field in ["id","channel_id"]):
                                 raise MonitorError("歷史補發結果尚未確認，保留傳送狀態。")
                             entry["pvp_message"] = {"guild_id":forum["guild"],"thread_id":result["channel_id"],"message_id":result["id"]}
@@ -942,6 +1183,10 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
                     entry["delivered_to"].append(forum["key"])
                     del entry["pvp_sending"]
                     store.save(state)
+                if routing.get("version") == 2:
+                    if finish_forum is None:
+                        raise MonitorError("新版論壇段落尚未完成，保留待發紀錄。")
+                    finish_forum(forum, article, routing, entry, lambda: store.save(state))
             if entry.get("backfill_request"):
                 post = entry.get("pvp_message")
                 if not post:
@@ -977,6 +1222,23 @@ def recover_pvp(http: HTTPClient, store: GitHubIssueStore, state: dict[str, Any]
     message = http.json(hook + "/messages/" + message_id + "?thread_id=" + thread, "Discord")
     if message.get("webhook_id") != target["webhook_id"] or message.get("channel_id") != thread:
         raise MonitorError("訊息與止戈論壇 Webhook 不符，未修改紀錄。")
+    part_matches = []
+    for entry in list(state["pending"].values()) + list(state.get("forum_updates", {}).values()):
+        index = entry.get("pvp_part_sending")
+        post = entry.get("pvp_message", {})
+        if index is None or post.get("thread_id") != thread or message_id in entry.get("pvp_part_ids", []):
+            continue
+        chunks = forum_chunks(Article(**entry["article"]), entry["routing"])
+        if index < len(chunks) and message.get("content") == chunks[index] and not message.get("embeds"):
+            part_matches.append(entry)
+    if len(part_matches) == 1:
+        entry = part_matches[0]
+        entry["pvp_part_ids"].append(message_id)
+        del entry["pvp_part_sending"]
+        store.save(state)
+        return "已核對同篇論壇的待確認段落並補記回執，沒有重送。下次掃描會接續整理。"
+    if part_matches:
+        raise MonitorError("論壇段落與多筆待確認快照相符，未修改回執。")
     def canonical(embeds):
         return [{k:e[k] for k in ["title","url","description","color","fields","footer"] if k in e} for e in embeds]
     matches = []
@@ -991,10 +1253,97 @@ def recover_pvp(http: HTTPClient, store: GitHubIssueStore, state: dict[str, Any]
     entry = state["pending"][matches[0]]
     entry["delivered_to"] = sorted(set(entry["delivered_to"] + [target["key"]]))
     del entry["pvp_sending"]
-    if entry.get("backfill_request"):
+    if entry.get("backfill_request") or entry["routing"].get("version") == 2:
         entry["pvp_message"] = {"guild_id":target["guild"],"thread_id":thread,"message_id":message_id}
     store.save(state)
     return "已核對止戈論壇訊息並補記回執，沒有重送；下次掃描會完成佇列。"
+
+
+def refresh_forum_posts(http: HTTPClient, store: GitHubIssueStore, state: dict[str, Any],
+                        target: dict[str, Any], articles: list[Article], requests: list[dict[str, Any]]) -> None:
+    """Edit named, previously acknowledged posts; never replace or delete a thread."""
+    if not isinstance(requests, list) or len(requests) > 20:
+        raise MonitorError("論壇修訂清單格式錯誤。")
+    by_url = {a.url: a for a in articles}
+    for spec in requests:
+        revision = spec.get("revision", "")
+        if not re.fullmatch(r"[a-z0-9-]{1,80}", revision):
+            raise MonitorError("論壇修訂識別碼錯誤。")
+        url = official_url(spec["url"], SOURCE_URL, article=True)
+        history = state.get("pvp_history", {}).get(backfill_key(spec["history_request_id"], url))
+        if not history or history["guild_id"] != target["guild"]:
+            raise MonitorError("找不到同一伺服器的原貼文回執，未建立替代貼文。")
+        key = hashlib.sha256((revision + ":" + url).encode()).hexdigest()[:32]
+        record = state.setdefault("forum_updates", {}).get(key)
+        if record is None:
+            if url not in by_url:
+                raise MonitorError("官網找不到指定修訂公告，保留原貼文。")
+            original = by_url[url]
+            routing = route_article(http, original, within_heading=spec.get("section_title", ""))
+            if routing["kind"] == "news":
+                raise MonitorError("指定修訂公告沒有流派或戰鬥章節，保留原貼文。")
+            if spec.get("section_date"):
+                date.fromisoformat(spec["section_date"])
+                routing["section_date"] = spec["section_date"]
+            article = Article(url, spec.get("title") or original.title, original.summary, original.published)
+            record = {"revision": revision, "url": url, "title": forum_title(article, routing),
+                      "article": asdict(article), "routing": routing, "complete": False,
+                      "pvp_message": {f: history[f] for f in ["guild_id", "thread_id", "message_id"]},
+                      "pvp_part_ids": [history["message_id"]]}
+            state["forum_updates"][key] = record
+            store.save(state)
+        post = record["pvp_message"]
+        if not record.get("complete"):
+            article = Article(**record["article"])
+            routing = record["routing"]
+            message_url = webhook_message_url(target, post["thread_id"], post["message_id"])
+            message = http.json(message_url, "Discord")
+            if message.get("webhook_id") != target["webhook_id"] or message.get("channel_id") != post["thread_id"]:
+                raise MonitorError("原貼文不屬於此論壇 Webhook，未修改。")
+            thread_info = message.get("thread", {})
+            if thread_info:
+                print("原貼文公開中繼資料：" + json.dumps({f: thread_info[f] for f in ["id", "name", "parent_id", "applied_tags"] if f in thread_info}, ensure_ascii=False))
+            payload = pvp_payload(article, routing)
+            edited = http.json(message_url, "Discord", method="PATCH", payload={
+                "content": payload["content"], "embeds": payload["embeds"],
+                "allowed_mentions": {"parse": []}})
+            if (edited.get("id") != post["message_id"] or edited.get("channel_id") != post["thread_id"] or
+                    edited.get("content") != payload["content"]):
+                raise MonitorError("Discord 尚未確認原貼文更新結果，保留修訂回執。")
+            send_forum_parts(http, target, article, routing, record, lambda: store.save(state))
+            record["complete"] = True
+            record["updated_at"] = utc_now()
+            record.pop("article", None)
+            record.pop("routing", None)
+            store.save(state)
+            print("已原篇更新流派、PvE 與 PvP 調整：" + record["title"] + "｜段數 " + str(len(record["pvp_part_ids"])) +
+                  "｜https://discord.com/channels/" + post["guild_id"] + "/" + post["thread_id"] + "/" + post["message_id"])
+        if target.get("bot_headers") and not record.get("metadata_complete"):
+            channel_url = "https://discord.com/api/v10/channels/" + post["thread_id"]
+            channel = http.json(channel_url, "Discord", headers=target["bot_headers"])
+            if channel.get("guild_id") != target["guild"] or channel.get("parent_id") != target["channel"]:
+                raise MonitorError("論壇貼文的父頻道不符，未修改標題或標籤。")
+            tags = sorted(set(channel.get("applied_tags", []) + target.get("tags", [])))
+            if len(tags) > 5:
+                raise MonitorError("原貼文標籤已達上限，未覆蓋原標籤。")
+            changed = http.json(channel_url, "Discord", method="PATCH", headers=target["bot_headers"],
+                                payload={"name": clip(record["title"], 100), "applied_tags": tags})
+            if changed.get("name") != clip(record["title"], 100) or not set(tags).issubset(changed.get("applied_tags", [])):
+                raise MonitorError("Discord 尚未確認論壇標題與標籤，保留待修訂。")
+            record["metadata_complete"] = True
+            store.save(state)
+            print("已統一論壇標題並套用更新情報標籤：" + record["title"])
+
+
+def read_forum_updates() -> list[dict[str, Any]]:
+    path = Path(__file__).with_name("official-forum-updates.json")
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data["requests"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise MonitorError("無法讀取論壇原篇修訂清單。") from None
 
 
 def write_summary(message: str, *, failed: bool = False) -> None:
@@ -1039,6 +1388,11 @@ def main() -> int:
                     forum = pvp_target(http,os.environ.get("PVP_DISCORD_WEBHOOK_URL", ""))
                     if forum and any(url.split("?")[0] == forum["url"].split("?")[0] for url in webhooks):
                         raise MonitorError("止戈分流與燕雲快報請設定不同的 Webhook。")
+                    if forum:
+                        try:
+                            forum_bot_settings(http, forum, os.environ.get("PVP_DISCORD_BOT_TOKEN", ""))
+                        except MonitorError as exc:
+                            print("::warning::" + str(exc) + "訊息內文仍使用原 Webhook 處理。")
                 except MonitorError as exc:
                     if args.mode == "test-pvp" or args.recover_pvp_message_url:
                         raise
@@ -1068,7 +1422,10 @@ def main() -> int:
                         articles = fetch_news(http)
                         if state is not None:
                             queue_pvp_backfills(http,articles,store,state,read_pvp_backfill_requests())
-                        message = process_scan(articles,store,state,webhooks,lambda url,a:send_discord(http,url,a),route=lambda a:route_article(http,a),forum=forum,send_forum=lambda target,a,r:send_pvp(http,target,a,r))
+                            if forum:
+                                refresh_forum_posts(http, store, state, forum, articles, read_forum_updates())
+                        message = process_scan(articles,store,state,webhooks,lambda url,a:send_discord(http,url,a),route=lambda a:route_article(http,a),forum=forum,send_forum=lambda target,a,r:send_pvp(http,target,a,r),
+                                               finish_forum=lambda target,a,r,e,save:send_forum_parts(http,target,a,r,e,save))
         print(message)
         write_summary(message)
         return 0

@@ -7,6 +7,8 @@ on:
     paths:
       - scan_official_news.py
       - official-pvp-backfill.json
+      - official-forum-updates.json
+      - official-forum-settings.json
       - test/test_official_news.py
       - .github/workflows/scan-official-news.yml
   workflow_dispatch:
@@ -60,5 +62,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           OFFICIAL_DISCORD_WEBHOOK_URLS: ${{ secrets.OFFICIAL_DISCORD_WEBHOOK_URLS }}
           PVP_DISCORD_WEBHOOK_URL: ${{ secrets.PVP_DISCORD_WEBHOOK_URL }}
+          PVP_DISCORD_BOT_TOKEN: ${{ secrets.PVP_DISCORD_BOT_TOKEN || secrets.DISCORD_BOT_TOKEN }}
           PYTHONUNBUFFERED: "1"
         run: python scan_official_news.py --mode "$MODE" --article-url "$ARTICLE_URL" --recover-pvp-message-url "$RECOVER_PVP_MESSAGE_URL"
