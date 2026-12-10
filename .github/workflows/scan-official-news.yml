@@ -3,50 +3,61 @@ name: Scan WWM official news
 on:
   schedule:
     - cron: "7,37 * * * *"
+  push:
+    paths:
+      - scan_official_news.py
+      - test/test_official_news.py
+      - .github/workflows/scan-official-news.yml
   workflow_dispatch:
     inputs:
       mode:
-        description: "scan：初始化／掃描；test：測試推播；preview：只讀取官網"
+        description: "scan：自動分流；test：快報測試；test-pvp：論壇測試；preview 類：唯讀"
         required: true
         default: scan
         type: choice
-        options:
-          - scan
-          - test
-          - preview
+        options: [scan, test, test-pvp, preview, preview-routing]
+      article_url:
+        description: "選填；preview-routing／test-pvp 指定台港澳官網公告網址"
+        type: string
+        required: false
+      recover_pvp_message_url:
+        description: "僅論壇已發送但回執失敗時，填完整訊息連結補記；不會重送"
+        type: string
+        required: false
 
 permissions:
   contents: read
   issues: write
 
-# This group is independent of redemption-code and YouTube workflows.
 concurrency:
   group: wwm-hmt-official-news-monitor-v1
   cancel-in-progress: false
 
 jobs:
   scan:
-    # All scans share one state Issue; use the default branch only.
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: discord-production
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.12"
-
+      - name: Test official news routing
+        run: python -m unittest discover -s test -p test_official_news.py
       - name: Scan official news
         env:
           MODE: ${{ inputs.mode || 'scan' }}
+          ARTICLE_URL: ${{ inputs.article_url }}
+          RECOVER_PVP_MESSAGE_URL: ${{ inputs.recover_pvp_message_url }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           OFFICIAL_DISCORD_WEBHOOK_URLS: ${{ secrets.OFFICIAL_DISCORD_WEBHOOK_URLS }}
+          PVP_DISCORD_WEBHOOK_URL: ${{ secrets.PVP_DISCORD_WEBHOOK_URL }}
           PYTHONUNBUFFERED: "1"
-        run: python scan_official_news.py --mode "$MODE"
+        run: python scan_official_news.py --mode "$MODE" --article-url "$ARTICLE_URL" --recover-pvp-message-url "$RECOVER_PVP_MESSAGE_URL"

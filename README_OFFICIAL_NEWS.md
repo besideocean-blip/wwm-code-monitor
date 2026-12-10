@@ -1,0 +1,60 @@
+# 台港澳官網公告分流
+
+沿用 `scan_official_news.py` 和同一份官網去重 Issue，每 30 分鐘排程掃描一次（第 7、37 分；GitHub 排程可能延遲）。兌換碼、YouTube 與陸服商品工作流程維持各自的設定與紀錄。
+
+## 分流規則
+
+| 新公告 | 燕雲快報 | 止戈為武論壇 |
+| --- | --- | --- |
+| 標題含「流派平衡調整公告」 | 不發送 | 每篇公告建立一篇論壇貼文，附完整官方連結與能明確摘出的止戈章節 |
+| 一般公告有明確止戈調整章節 | 照常發完整公告連結 | 另外發布該篇的止戈章節摘錄 |
+| 其他活動、外觀、維護或只有 PvE 調整 | 照常發送 | 不發送 |
+
+專屬流派平衡公告可能同時包含一般、PvE 和 PvP 改動；論壇卡片不把全文標成 PvP。摘錄依官方明確的章節標題（例如「止戈體驗優化」「提升止戈體驗」「改善止戈網路」），在下一個同級章節停止。單純提到止戈、非止戈、活動介紹，不視為止戈調整章節。摘要過長會截斷並附原文，不使用 AI 改寫或推測未標明的適用範圍。
+
+## 設定
+
+1. Discord 伺服器設定 → 整合 → Webhooks，新增 Webhook，頻道選「止戈為武」論壇。
+2. GitHub Settings → Environments → `discord-production` → Add environment secret。
+3. 名稱填 `PVP_DISCORD_WEBHOOK_URL`，內容填該論壇的原始 Webhook 網址；只填一個，不附 `thread_id`。
+4. 保留 `OFFICIAL_DISCORD_WEBHOOK_URLS`。一般公告繼續使用原有的一個或多個 Webhook。
+
+一篇公告建立一篇論壇貼文；後續公告另開新篇，方便各版本討論。論壇若設定了發文必選標籤，需先取消該要求；目前未指定自動標籤 ID。Webhook 不公開、不放程式碼或聊天。
+
+## 排程與手動模式
+
+Actions → **Scan WWM official news** → Run workflow：
+
+- `scan`：正常掃描與分流；推送成功才記錄各收件頻道的回執。
+- `preview`：唯讀公告列表。
+- `preview-routing`：唯讀分流預覽；可在 `article_url` 指定官網公告，不發 Discord、不改去重紀錄。
+- `test`：對燕雲快報各發一則既有公告測試；不改去重紀錄。
+- `test-pvp`：向止戈論壇開一篇標有「測試」的貼文；預設選最新流派平衡公告，也可填 `article_url`；不改去重紀錄。
+
+修改監控程式或其測試時，push 也會觸發同一個序列工作流程，先跑測試再正常掃描。所有排程、手動、push 使用原有 concurrency group，避免同時更新去重狀態。
+
+## 紀錄與重試
+
+- 新分流沿用既有已讀紀錄，不會把歷史公告整批補推到論壇。第一次部署到全新儲存庫時仍只建立基準，不推舊文。
+- 已排入佇列的舊版公告保留原投遞計畫與已送達回執，避免升級時改投或重送。
+- 新公告保存分流快照；各頻道成功回執分別保留。快報已送達、論壇暫時失敗時，不重發快報。
+- 缺少或無法驗證止戈 Webhook 時，一般公告繼續處理；需要論壇的資料保留待發。
+- 一般公告內文無法解析時保留待分流，避免漏掉未能核對的止戈章節。專屬流派平衡公告可依確定標題分流，只提供完整原文連結。
+- 以公告網址判斷新文；同網址公告後續編修不會自動觸發另一篇通知。
+- 論壇發送前先保存傳送狀態。收到明確拒絕時可重試；連線中斷、5xx 或發送後回執失敗時，保留待確認狀態，避免重複開篇。
+
+若論壇已出現訊息、工作流程卻顯示待確認：複製該篇**訊息連結**，手動執行 `scan`，填入 `recover_pvp_message_url`。程式會使用同一 Webhook 讀回訊息並比對官方網址、標題、章節快照與伺服器；符合才補記回執，不發新篇。若未收到，保留待確認狀態供維護者核對，不要清空去重 Issue。
+
+## 測試
+
+```sh
+python -m unittest discover -s test -p test_official_news.py
+```
+
+只使用 Python 標準函式庫；測試採模擬 HTTP 與狀態儲存，不會傳送真實 Discord 訊息。
+
+## 官方參考
+
+- 流派平衡公告範例：https://www.wherewindsmeetgame.com/hmt/news/official/1113PathBalance.html
+- 一般公告內的止戈章節：https://www.wherewindsmeetgame.com/hmt/news/official/723update.html
+- Discord 論壇 Webhook：https://docs.discord.com/developers/resources/webhook#execute-webhook

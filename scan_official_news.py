@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Monitor the WWM HMT official news archive using only Python's standard library.
 
-Modes: scan (baseline on first run), test (one existing article, no state writes),
-preview (read-only, no credentials required). State lives in a dedicated Issue.
+Modes: scan (shared queue and routing), test/test-pvp (explicit delivery tests),
+preview/preview-routing (read-only). State lives in the existing dedicated Issue.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -39,6 +40,12 @@ ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 class MonitorError(Exception):
     """An actionable error that can be printed without leaking a token."""
+
+
+class HTTPRequestError(MonitorError):
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
 
 
 def clean_text(value: str) -> str:
@@ -232,7 +239,7 @@ class HTTPClient:
                     ("Discord", 429): "已達發送速率限制，保留狀態待下次重試。",
                 }
                 hint = hints.get((service, status), "已停止並保留已儲存的紀錄。")
-                raise MonitorError(f"{service} HTTP {status}。{hint}") from None
+                raise HTTPRequestError(f"{service} HTTP {status}。{hint}", status) from None
             except (urllib.error.URLError, TimeoutError, OSError):
                 if idempotent and attempt < 2:
                     time.sleep(2 ** attempt)
@@ -326,6 +333,20 @@ def validate_state(state: Any) -> None:
             if (not isinstance(receipts, list) or any(not isinstance(receipt, str) or
                     not ID_PATTERN.fullmatch(receipt) for receipt in receipts)):
                 raise ValueError
+            if "routing_pending" in entry and entry["routing_pending"] is not True:
+                raise ValueError
+            if "routing" in entry:
+                routing = entry["routing"]
+                if (not isinstance(routing, dict) or routing.get("version") != 1 or
+                        routing.get("kind") not in {"news", "balance", "sections"} or
+                        not isinstance(routing.get("excerpt"), str) or len(routing["excerpt"]) > 6400):
+                    raise ValueError
+                if routing["kind"] == "sections" and not routing["excerpt"]:
+                    raise ValueError
+            if "pvp_sending" in entry and ("routing" not in entry or
+                    not isinstance(entry["pvp_sending"], str) or
+                    not ID_PATTERN.fullmatch(entry["pvp_sending"])):
+                raise ValueError
         except (TypeError, ValueError, KeyError, MonitorError):
             raise MonitorError("官網待發紀錄損壞，已停止；未重建或清空原有紀錄。") from None
 
@@ -373,11 +394,20 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
             if key in seen:
                 continue
             if key not in pending:
-                pending[key] = {"article": dict(entry["article"]),
-                                "delivered_to": sorted(set(entry["delivered_to"]))}
+                pending[key] = copy.deepcopy(entry)
+                pending[key]["delivered_to"] = sorted(set(entry["delivered_to"]))
             else:
                 if pending[key]["article"]["url"] != entry["article"]["url"]:
                     raise MonitorError("官網待發紀錄的網址識別衝突，已停止並保留原紀錄。")
+                for field in ["routing", "pvp_sending"]:
+                    if field in entry:
+                        if field in pending[key] and pending[key][field] != entry[field]:
+                            raise MonitorError("官網分流快照或待確認傳送有衝突，已保留原紀錄。")
+                        pending[key][field] = copy.deepcopy(entry[field])
+                if entry.get("routing_pending") and "routing" not in pending[key]:
+                    pending[key]["routing_pending"] = True
+                if "routing" in pending[key]:
+                    pending[key].pop("routing_pending", None)
                 pending[key]["delivered_to"] = sorted(
                     set(pending[key]["delivered_to"]) | set(entry["delivered_to"]))
     merged = {"schema": 1, "source": SOURCE_URL,
@@ -520,13 +550,219 @@ def send_discord(http: HTTPClient, webhook: str, article: Article, *, test: bool
         raise MonitorError("Discord 未確認訊息建立結果，未記錄為推播成功。")
 
 
+@dataclass(frozen=True)
+class BodyBlock:
+    text: str
+    level: int = 0
+
+
+class ArticleBodyParser(HTMLParser):
+    """Read visible article blocks; menus, scripts and footers are excluded."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack: list[str] = []
+        self.root: int | None = None
+        self.found = False
+        self.parts: list[str] = []
+        self.block_tag = ""
+        self.blocks: list[BodyBlock] = []
+        self.hidden_at: list[int] = []
+
+    def flush(self) -> None:
+        text = clean_text("".join(self.parts))
+        if text:
+            level = int(self.block_tag[1]) if re.fullmatch(r"h[1-6]", self.block_tag) else 0
+            self.blocks.append(BodyBlock(text, level))
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if "artText" in (a.get("class") or "").split():
+            self.root = len(self.stack) + 1
+            self.found = True
+        if tag not in VOID_TAGS:
+            self.stack.append(tag)
+            if (tag in {"script", "style", "noscript"} or "hidden" in a or
+                    a.get("aria-hidden") == "true" or
+                    re.search(r"display\s*:\s*none", a.get("style") or "", re.I)):
+                self.hidden_at.append(len(self.stack))
+        if self.root and not self.hidden_at:
+            if tag in {"p", "li", "h1", "h2", "h3", "h4", "h5", "h6"}:
+                self.flush()
+                self.block_tag = tag
+            elif tag == "br":
+                self.flush()
+
+    def handle_endtag(self, tag):
+        if tag in VOID_TAGS:
+            return
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index] == tag:
+                if self.root and not self.hidden_at and (tag == self.block_tag or index + 1 == self.root):
+                    self.flush()
+                    self.block_tag = ""
+                if self.root and index + 1 <= self.root:
+                    self.root = None
+                self.hidden_at = [depth for depth in self.hidden_at if depth <= index]
+                del self.stack[index:]
+                return
+
+    def handle_data(self, text):
+        if self.root and not self.hidden_at:
+            self.parts.append(text)
+
+
+def heading_level(block: BodyBlock) -> int:
+    if block.level:
+        return block.level
+    text = block.text
+    # The older site uses short standalone paragraphs instead of h4 headings.
+    if len(text) > 55 or re.search(r"[。！？；]", text) or re.match(r"\d+\s*[、.．]", text):
+        return 0
+    if re.fullmatch(r"[〖【].+[〗】]", text):
+        return 5
+    if re.fullmatch(r"(?:鳴金|牽絲|裂石|破竹)[·・．.]?.{1,3}(?:流派)?[：:]?", text):
+        return 6
+    if re.search(r"優化|最佳化|改善|調整|修復|修正|平衡|更新|體驗", text):
+        return 6
+    return 0
+
+
+def pvp_heading(text: str) -> bool:
+    # Negations such as 非止戈 must never count as PvP confirmation.
+    return (len(text) <= 55 and bool(re.search(r"止戈|\bPvP\b", text, re.I)) and
+            not re.search(r"非止戈|止戈以外|止戈外|非\s*PvP|\bPvE\b|副本|非玩家", text, re.I) and
+            bool(re.search(r"優化|最佳化|改善|提升|調整|修復|修正|平衡|更新", text)))
+
+
+def extract_pvp_sections(html: str) -> str:
+    parser = ArticleBodyParser()
+    parser.feed(html)
+    parser.close()
+    parser.flush()
+    if not parser.found or not parser.blocks:
+        raise MonitorError("公告內文未能完整解析，保留待分流紀錄。")
+    output: list[str] = []
+    index = 0
+    while index < len(parser.blocks):
+        block = parser.blocks[index]
+        level = heading_level(block)
+        if not level or not pvp_heading(block.text):
+            index += 1
+            continue
+        lines = [block.text]
+        last_number = 0
+        index += 1
+        while index < len(parser.blocks):
+            following = parser.blocks[index]
+            boundary = heading_level(following)
+            if boundary and boundary <= level:
+                break
+            number = re.match(r"^(\d{1,2})\s*[、.．]", following.text)
+            # Some old patch notes concatenate the next numbered list without a
+            # heading. Stop at a numbering reset rather than append that list.
+            if number and last_number and int(number[1]) < last_number:
+                break
+            if number:
+                last_number = int(number[1])
+            lines.append(following.text)
+            index += 1
+        if len(lines) > 1:
+            output.append("\n".join(lines))
+    return "\n\n".join(output)
+
+
+def balance_title(title: str) -> bool:
+    return "流派平衡調整公告" in re.sub(r"\s+", "", title)
+
+
+def route_article(http: HTTPClient, article: Article) -> dict[str, Any]:
+    dedicated = balance_title(article.title)
+    if "/jm/activity/" in article.url and not dedicated:
+        return {"version": 1, "kind": "news", "excerpt": ""}
+    # Only pending/new articles reach this function. Previously seen history is
+    # not downloaded again or backfilled into the new forum.
+    try:
+        raw = http.request(article.url, "官網")
+        excerpt = extract_pvp_sections(raw.decode("utf-8-sig"))
+    except (MonitorError, UnicodeError):
+        if not dedicated:
+            raise MonitorError("一般公告內文暫時無法核對止戈章節，保留待分流紀錄。") from None
+        # The exact title alone is sufficient to route a dedicated announcement.
+        # An unavailable body must never produce an invented PvP summary.
+        print("::warning::流派平衡公告內文暫時無法擷取，本次只提供官方完整公告連結。")
+        excerpt = ""
+    excerpt = clip(excerpt, 3200)
+    return {"version": 1, "kind": "balance" if dedicated else "sections" if excerpt else "news",
+            "excerpt": excerpt}
+
+
+def pvp_target(http: HTTPClient, value: str) -> dict[str, str] | None:
+    if not value.strip():
+        print("::notice::止戈論壇尚未設定 PVP_DISCORD_WEBHOOK_URL；相關公告會保留待發。")
+        return None
+    try:
+        hooks = parse_webhooks(value)
+    except MonitorError:
+        raise MonitorError("PVP_DISCORD_WEBHOOK_URL 格式錯誤，請設定論壇的原始 Webhook 網址。") from None
+    if len(hooks) != 1:
+        raise MonitorError("PVP_DISCORD_WEBHOOK_URL 請只設定一個止戈論壇 Webhook。")
+    parts = urllib.parse.urlsplit(hooks[0])
+    if "thread_id" in urllib.parse.parse_qs(parts.query):
+        raise MonitorError("止戈分流會為每篇公告建立論壇貼文，Webhook 請不要附上 thread_id。")
+    hook = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    info = http.json(hook, "Discord")
+    if (not isinstance(info, dict) or info.get("type") != 1 or
+            info.get("id") != parts.path.split("/")[-2] or
+            not all(re.fullmatch(r"[0-9]{17,20}", str(info.get(k, ""))) for k in ["guild_id", "channel_id"])):
+        raise MonitorError("止戈論壇 Webhook 資料無法驗證，未發送訊息。")
+    print("止戈論壇 Webhook 已驗證。")
+    identity = "pvp-forum:" + info["guild_id"] + ":" + info["channel_id"]
+    return {"url": hook + "?wait=true", "key": webhook_key(identity),
+            "guild": info["guild_id"], "channel": info["channel_id"], "webhook_id": info["id"]}
+
+
+def pvp_payload(article: Article, routing: dict[str, Any], *, test: bool = False) -> dict[str, Any]:
+    dedicated = routing["kind"] == "balance"
+    excerpt = routing["excerpt"]
+    description = ("完整流派平衡公告，適用範圍依官方各段說明。" if dedicated else
+                   "以下摘錄官方明確標示的止戈調整章節。")
+    if excerpt:
+        description += "\n\n" + excerpt
+        if excerpt.endswith("…"):
+            description += "\n其餘內容請查看官方完整公告。"
+    elif dedicated:
+        description += "\n請開啟官方原文，查看完整調整內容。"
+    payload = discord_payload(article, test=test)
+    payload["username"] = "燕雲茶館｜止戈情報"
+    payload["thread_name"] = clip(("【測試】" if test else "") + article.title +
+                                  ("" if dedicated else "｜止戈調整"), 100)
+    payload["content"] = "⚔️ **" + ("止戈分流測試" if test else
+                                "台港澳官方流派平衡公告" if dedicated else "台港澳官方止戈調整") + "**"
+    embed = payload["embeds"][0]
+    embed["description"] = clip(description, 3800)
+    embed["color"] = 0x55734C
+    embed["footer"] = {"text": "台港澳官方網站｜止戈段落依官方章節標題摘錄"}
+    return payload
+
+
+def send_pvp(http: HTTPClient, target: dict[str, str], article: Article,
+             routing: dict[str, Any], *, test: bool = False) -> dict[str, Any]:
+    result = http.json(target["url"], "Discord", method="POST",
+                       payload=pvp_payload(article, routing, test=test))
+    if (not isinstance(result, dict) or
+            not re.fullmatch(r"[0-9]{17,20}", str(result.get("id", ""))) or
+            not re.fullmatch(r"[0-9]{17,20}", str(result.get("channel_id", ""))) or
+            result["channel_id"] == target["channel"]):
+        raise MonitorError("Discord 尚未確認論壇貼文建立結果；已保留傳送狀態，請核對論壇。")
+    return result
+
+
 def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[str, Any] | None,
-                 webhooks: list[str], send) -> str:
-    """Persist the pending queue first, then each successful recipient receipt."""
-    if not articles:
-        raise MonitorError("官網公告清單為空，未修改紀錄。")
-    if not webhooks:
-        raise MonitorError("沒有設定官網推播的 Webhook，未修改紀錄。")
+                 webhooks: list[str], send, *, route=None, forum=None, send_forum=None) -> str:
+    """Use one durable queue; record news and forum receipts independently."""
+    if not articles or not webhooks:
+        raise MonitorError("官網清單或一般公告 Webhook 為空，未修改紀錄。")
     if state is None:
         store.save(new_state(articles))
         return f"初始化完成：已記錄 {len(articles)} 篇既有公告；沒有推播舊文。"
@@ -535,31 +771,103 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
     added = 0
     for article in articles:
         if article.key not in known and article.key not in state["pending"]:
-            state["pending"][article.key] = {"article": asdict(article), "delivered_to": []}
+            entry = {"article": asdict(article), "delivered_to": []}
+            if route is not None:
+                entry["routing_pending"] = True
+            state["pending"][article.key] = entry
             added += 1
     if added:
-        store.save(state)  # Never send if the durable pending queue cannot be saved.
+        store.save(state)
     targets = [(url, webhook_key(url)) for url in webhooks]
     completed = 0
+    errors: list[str] = []
     pending_keys = sorted(state["pending"], key=lambda key: (
-        state["pending"][key]["article"]["published"],
-        state["pending"][key]["article"]["url"]))
+        state["pending"][key]["article"]["published"], state["pending"][key]["article"]["url"]))
     for key in pending_keys:
         entry = state["pending"][key]
         article = Article(**entry["article"])
-        for url, target_key in targets:
-            if target_key in entry["delivered_to"]:
-                continue
-            send(url, article)
-            entry["delivered_to"].append(target_key)
-            store.save(state)  # A successful channel is skipped on the next retry.
-        state["seen"].append(key)
-        state["seen"].sort()
-        del state["pending"][key]
-        store.save(state)
-        completed += 1
-        print(f"已推播：{article.published}｜{clip(article.title, 120)}")
-    return f"掃描完成：官網共 {len(articles)} 篇；新增 {added} 篇；完成推播 {completed} 篇。"
+        try:
+            if entry.get("routing_pending"):
+                if route is None:
+                    raise MonitorError("有尚待分流的公告，請使用新版工作流程繼續。")
+                entry["routing"] = route(article)
+                del entry["routing_pending"]
+                store.save(state)
+            # Entries queued before this upgrade keep their original delivery
+            # plan, including recipients already acknowledged by the old code.
+            routing = entry.get("routing", {"version": 1, "kind": "news", "excerpt": ""})
+            needs_forum = routing["kind"] in {"balance", "sections"}
+            if routing["kind"] != "balance":
+                for url, target_key in targets:
+                    if target_key not in entry["delivered_to"]:
+                        send(url, article)
+                        entry["delivered_to"].append(target_key)
+                        store.save(state)
+            if needs_forum:
+                if forum is None:
+                    continue
+                if forum["key"] not in entry["delivered_to"]:
+                    if entry.get("pvp_sending"):
+                        print("::warning::止戈論壇有一筆傳送尚待確認，未重新建立貼文；" + article.title)
+                        continue
+                    entry["pvp_sending"] = forum["key"]
+                    try:
+                        store.save(state)
+                    except MonitorError:
+                        del entry["pvp_sending"]
+                        raise
+                    try:
+                        send_forum(forum, article, routing)
+                    except HTTPRequestError as exc:
+                        if exc.status in {400,401,403,404,405,413,415,429}:
+                            del entry["pvp_sending"]
+                            store.save(state)
+                        raise
+                    entry["delivered_to"].append(forum["key"])
+                    del entry["pvp_sending"]
+                    store.save(state)
+            state["seen"].append(key)
+            state["seen"].sort()
+            del state["pending"][key]
+            store.save(state)
+            completed += 1
+            print(f"已推播：{article.published}｜{clip(article.title,120)}｜分流：{routing['kind']}")
+        except MonitorError as exc:
+            errors.append(str(exc))
+            print("::warning::" + str(exc))
+    message = (f"掃描完成：官網共 {len(articles)} 篇；新增 {added} 篇；完成推播 {completed} 篇；"
+               f"待發 {len(state['pending'])} 篇。")
+    if errors:
+        raise MonitorError(message + "部分公告保留待重試：" + errors[0])
+    return message
+
+
+def recover_pvp(http: HTTPClient, store: GitHubIssueStore, state: dict[str, Any],
+                target: dict[str, str], message_url: str) -> str:
+    match = re.fullmatch(r"https://(?:ptb\.|canary\.)?discord\.com/channels/([0-9]{17,20})/([0-9]{17,20})/([0-9]{17,20})", message_url.strip())
+    if not match or match[1] != target["guild"]:
+        raise MonitorError("請填同一伺服器的完整 Discord 訊息連結。")
+    thread, message_id = match[2], match[3]
+    hook = target["url"].split("?")[0]
+    message = http.json(hook + "/messages/" + message_id + "?thread_id=" + thread, "Discord")
+    if message.get("webhook_id") != target["webhook_id"] or message.get("channel_id") != thread:
+        raise MonitorError("訊息與止戈論壇 Webhook 不符，未修改紀錄。")
+    def canonical(embeds):
+        return [{k:e[k] for k in ["title","url","description","color","fields","footer"] if k in e} for e in embeds]
+    matches = []
+    for key, entry in state["pending"].items():
+        if entry.get("pvp_sending") != target["key"] or "routing" not in entry:
+            continue
+        expected = pvp_payload(Article(**entry["article"]), entry["routing"])
+        if message.get("content") == expected["content"] and canonical(message.get("embeds",[])) == canonical(expected["embeds"]):
+            matches.append(key)
+    if len(matches) != 1:
+        raise MonitorError("找不到唯一符合待發快照的論壇訊息，未重送或修改紀錄。")
+    entry = state["pending"][matches[0]]
+    entry["delivered_to"] = sorted(set(entry["delivered_to"] + [target["key"]]))
+    del entry["pvp_sending"]
+    store.save(state)
+    return "已核對止戈論壇訊息並補記回執，沒有重送；下次掃描會完成佇列。"
 
 
 def write_summary(message: str, *, failed: bool = False) -> None:
@@ -575,45 +883,75 @@ def write_summary(message: str, *, failed: bool = False) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("scan", "test", "preview"), default="scan")
+    parser.add_argument("--mode", choices=("scan", "test", "preview", "preview-routing", "test-pvp"), default="scan")
+    parser.add_argument("--article-url", default="")
+    parser.add_argument("--recover-pvp-message-url", default="")
     args = parser.parse_args()
     try:
         http = HTTPClient()
-        if args.mode == "preview":
+        if args.mode in {"preview", "preview-routing"}:
             articles = fetch_news(http)
-            latest = articles[-1]
-            print(json.dumps({"source": SOURCE_URL, "article_count": len(articles),
-                              "latest": asdict(latest),
-                              "discord_preview": discord_payload(latest, test=True)},
-                             ensure_ascii=False, indent=2))
+            if args.mode == "preview-routing":
+                chosen = [a for a in articles if a.url == official_url(args.article_url,SOURCE_URL,article=True)] if args.article_url else articles[-10:]
+                if not chosen:
+                    raise MonitorError("官網列表找不到指定公告，請核對完整網址。")
+                print(json.dumps([{"article":asdict(a),"routing":route_article(http,a)} for a in chosen],ensure_ascii=False,indent=2))
+            else:
+                print(json.dumps({"source":SOURCE_URL,"article_count":len(articles),"latest":asdict(articles[-1]),"discord_preview":discord_payload(articles[-1],test=True)},ensure_ascii=False,indent=2))
             message = f"預覽完成：解析 {len(articles)} 篇公告；未推播、未修改去重紀錄。"
         else:
             webhooks = parse_webhooks(os.environ.get("OFFICIAL_DISCORD_WEBHOOK_URLS", ""))
             if args.mode == "test":
-                article = fetch_news(http, all_pages=False)[-1]
+                article = fetch_news(http,all_pages=False)[-1]
                 for webhook in webhooks:
-                    send_discord(http, webhook, article, test=True)
-                message = f"測試完成：已向 {len(webhooks)} 個設定的 Webhook 發送各 1 則測試；未修改去重紀錄。"
+                    send_discord(http,webhook,article,test=True)
+                message = f"測試完成：已向 {len(webhooks)} 個一般公告 Webhook 發送各 1 則測試；未修改去重紀錄。"
             else:
-                store = GitHubIssueStore(http, os.environ.get("GITHUB_TOKEN", ""),
-                                         os.environ.get("GITHUB_REPOSITORY", ""))
-                state = store.load()
-                articles = fetch_news(http)
-                message = process_scan(articles, store, state, webhooks,
-                                       lambda url, article: send_discord(http, url, article))
+                forum = None
+                try:
+                    forum = pvp_target(http,os.environ.get("PVP_DISCORD_WEBHOOK_URL", ""))
+                    if forum and any(url.split("?")[0] == forum["url"].split("?")[0] for url in webhooks):
+                        raise MonitorError("止戈分流與燕雲快報請設定不同的 Webhook。")
+                except MonitorError as exc:
+                    if args.mode == "test-pvp" or args.recover_pvp_message_url:
+                        raise
+                    print("::warning::"+str(exc)+"一般公告會照常處理，止戈分流保留待發。")
+                    forum = None
+                if args.mode == "test-pvp":
+                    if not forum:
+                        raise MonitorError("請先設定 PVP_DISCORD_WEBHOOK_URL。")
+                    articles = fetch_news(http)
+                    chosen = [a for a in articles if a.url == official_url(args.article_url,SOURCE_URL,article=True)] if args.article_url else [a for a in articles if balance_title(a.title)]
+                    if not chosen:
+                        raise MonitorError("官網列表找不到可測試的流派平衡公告。")
+                    article = chosen[-1]
+                    routing = route_article(http,article)
+                    if routing["kind"] == "news":
+                        raise MonitorError("指定公告沒有符合止戈分流規則的標題或章節，沒有發送測試。")
+                    result = send_pvp(http,forum,article,routing,test=True)
+                    message = "止戈論壇測試完成；未修改去重紀錄。貼文：https://discord.com/channels/"+forum["guild"]+"/"+result["channel_id"]
+                else:
+                    store = GitHubIssueStore(http,os.environ.get("GITHUB_TOKEN", ""),os.environ.get("GITHUB_REPOSITORY", ""))
+                    state = store.load()
+                    if args.recover_pvp_message_url:
+                        if state is None or forum is None:
+                            raise MonitorError("缺少既有去重紀錄或止戈論壇設定，無法復原。")
+                        message = recover_pvp(http,store,state,forum,args.recover_pvp_message_url)
+                    else:
+                        articles = fetch_news(http)
+                        message = process_scan(articles,store,state,webhooks,lambda url,a:send_discord(http,url,a),route=lambda a:route_article(http,a),forum=forum,send_forum=lambda target,a,r:send_pvp(http,target,a,r))
         print(message)
         write_summary(message)
         return 0
     except MonitorError as exc:
         message = str(exc)
-        print("ERROR: " + message, file=sys.stderr)
-        write_summary(message, failed=True)
+        print("ERROR: "+message,file=sys.stderr)
+        write_summary(message,failed=True)
         return 1
     except Exception as exc:
-        # Do not print repr/traceback: urllib exceptions can include a secret URL.
         message = f"未預期的錯誤（{type(exc).__name__}）；未自動清空去重紀錄，請檢查程式。"
-        print("ERROR: " + message, file=sys.stderr)
-        write_summary(message, failed=True)
+        print("ERROR: "+message,file=sys.stderr)
+        write_summary(message,failed=True)
         return 1
 
 
