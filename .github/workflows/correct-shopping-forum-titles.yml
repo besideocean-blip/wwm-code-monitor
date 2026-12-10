@@ -1,0 +1,160 @@
+name: Correct WWM shopping forum titles
+
+on:
+  push:
+    paths:
+      - .github/workflows/correct-shopping-forum-titles.yml
+
+permissions: {}
+
+jobs:
+  rename:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    environment: discord-production
+    timeout-minutes: 12
+    steps:
+      - name: Verify forum permissions and correct titles
+        env:
+          FORUM_BOT_TOKEN: ${{ secrets.PVP_DISCORD_BOT_TOKEN || secrets.DISCORD_BOT_TOKEN }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import time
+          from collections import Counter
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          
+          GUILD = '1458839484668838073'
+          FORUM = '1573175558924140596'
+          DISCORD = 'https://discord.com/api/v10'
+          CATALOG = 'https://ruanni-yanwu-teahouse.besideocean.chatgpt.site/api/products?public=1'
+          MANAGE_THREADS = 1 << 34
+          VIEW_CHANNEL = 1 << 10
+          ADMINISTRATOR = 1 << 3
+          ALIASES = {'寵物配飾': '夥伴配飾', '伙伴配飾': '夥伴配飾', '寵物套裝': '夥伴套裝', '伙伴套裝': '夥伴套裝', '套裝': '人物套裝'}
+          PREFIXES = {'套裝', '人物套裝', '髮型', '配飾', '人物配飾', '武器外觀', '伙伴配飾', '夥伴配飾', '寵物配飾',
+                      '伙伴套裝', '夥伴套裝', '寵物套裝', '武學特效', '奇術特效', '特效', '坐騎', '外觀禮包', '資源禮包', '其他'}
+          PAIRS = [["1573803437169315937","auto-03ece5fac17728e83c6ba06e9f8c"],["1575717724968067107","auto-0693141fc03b09f2318928c5a9cb"],["1575696403047653401","auto-07689bd19ec1174cf6b5fe17ec42"],["1575990126427775097","auto-0b76d1700ff0fcc214d7b92451e8"],["1573577596820525118","auto-0e16361e578c09f3940e961f5d47"],["1575696357526601732","auto-0efaa2fc6102bd02964b9b7551b5"],["1573580782864437369","auto-10aa4a9d0c213c9ba795df06fb8c"],["1573577579259236443","auto-114f50d073063e3b248940e5b7b5"],["1579954996999618742","auto-14d5eb8c5100af809309fa892f4c"],["1575696343073034363","auto-164c2a8001609d044ecc974259ee"],["1573283147901042810","auto-1652a458ae58994d599c5fad40a5"],["1575990120660860949","auto-1692d70d1cb4317ea433583c5656"],["1573283206554460210","auto-192b58f6a54837382eb9bb3c78f3"],["1575717712376897547","auto-1b15f6b7adabb1af0eeb92fcf1f2"],["1573580670058365100","auto-1bd438bf86029268ec89c98d13f9"],["1573283244063989825","auto-1c271b3a4d5c335a190c0d3e107d"],["1573580708134260858","auto-1c85ff8d2cab652b007cfdece499"],["1573577574800429208","auto-1d15e947f67a3ecee8562bfeca42"],["1575990108807635176","auto-2130fc23e03dd9377cb873f484af"],["1573283167933169769","auto-238f47ac0d40380caf4a4e0de16e"],["1573580806608388117","auto-24a99ea58611e388616b970b99f0"],["1573580661787197531","auto-261c56c911bcf872f992d5568d95"],["1579954977965744199","auto-26cbe504c8c8baf1e18618e5ff21"],["1575696314019217501","auto-27bd7320d20738c69a98bb4ba851"],["1573580733711384619","auto-281e0922a0d2f534742073970dc7"],["1573577653225660428","auto-29c2220c794814e25e5112983140"],["1573310555014307903","auto-2aff4c9bbfb12627d8706f74434d"],["1573577491392503920","auto-2b124dcd5ce84c5a276f377d3d65"],["1575696384353378368","auto-2b534acb589861321866663a0a19"],["1573283180482658336","auto-2b64ba03065d3f9396d0603192a6"],["1573283194462273618","auto-2d00247052e6331989cda465c949"],["1575717729451647038","auto-2e6c2ad03d19596b53f221f71091"],["1573580787155206165","auto-2f12e7518178b7ac795ef28b3c26"],["1573577566420209766","auto-30e5f6ba2332a924aafaa3c7c0cd"],["1573577562121175092","auto-36faf835853b32078938c907d4ee"],["1573803441799831565","auto-376ecf21e27c100f4ee76e0e8db3"],["1573283232542363761","auto-37b2284c6fb9fc08bb647abb3d13"],["1573577530223493141","auto-3842bb64a3e64aeafb4703fb4f5a"],["1573803433268347064","auto-3aaf82dbb6e81cf2c029cb4274f2"],["1573580716594430066","auto-3cb7fb83966e92899ab04ed8a958"],["1573580766414110843","auto-4186f642369f2c91126a5c66b82a"],["1573577524850458676","auto-43ae56faf67aef5d75803ea37796"],["1579208819400253451","auto-446881924152baa7330a3b5aeeb6"],["1573577610108211262","auto-45652c9d2c5db019128b9eb047d7"],["1573577639615135787","auto-48475c9a2678b8feb0c5748e9aed"],["1573283226099912758","auto-487af80dbab446df640a601dd6b1"],["1573577583453540495","auto-4ad5b980e457f3e37cba6b46c336"],["1579954990586527890","auto-4b099cd72e77705a6ecd5bf7e936"],["1575696375742595223","auto-4d9be916dc06d9d570c1af3e9a01"],["1573577549055791178","auto-4da0299fb984a630658a15a0705b"],["1573580791408107631","auto-4df8794bc9b2ce1f65b18c87355e"],["1575990132077494486","auto-51cede3d5739819a94b77221c718"],["1573577505535819881","auto-57cd85dc6c8900b4d0f290110310"],["1573283220076757135","auto-59afdb2c25b5b2139f6256aba610"],["1575696393539166230","auto-5b998b57e233ed43fc3f70d20e58"],["1573580691810287717","auto-5cbd42757bc9bb4dca8dc19d0352"],["1573577630672883713","auto-6066201dfc567efe49c8c9a75bd3"],["1573577601430327307","auto-623f232092dcceaf6f8ba04e1fe9"],["1573577481976287314","auto-67d748ea2907093799e7ce3aaf28"],["1573580749519454399","auto-6974beed2e1a16940c6c6ed1d049"],["1573580696125968384","auto-6b5b85ab8aeee61d913082ed4e26"],["1573577515442638960","auto-6b707adb620814b2c3f08ac1f5a5"],["1575700771985428603","auto-6c56d4449791363eebcb4cd16721"],["1573283200568922157","auto-6cde02f1cbb7c4e318ab7a5484f7"],["1573577534568669225","auto-6d2fc427d1e9aefb6caa2599c89d"],["1573803423772704893","auto-6dd6c99f3dac5bf17f12448e75dc"],["1573577553434648650","auto-6dddd5bc98cf8425360c16cef45d"],["1575990095394111561","auto-70a3e849aed14666e75723c4dabe"],["1573580665830641715","auto-72890403c2053f427d254e4bb074"],["1573283238414254225","auto-75cef399a9c52c5274474e7a7647"],["1575717764365164665","auto-761a1a9a7157b2702cb35cd51578"],["1573577519993454633","auto-762a853c66a270cc99538b8b23ec"],["1573577592488075287","auto-792a2efcea899a77a694bc038b51"],["1575696327864746038","auto-7952ef7e602749a00316f720c9d8"],["1575696318226239683","auto-7dfddbb7250773cfe220a4f0cc80"],["1575717733922897921","auto-7ec72451a0b0b41be805643ec117"],["1573580703092965379","auto-7eea94673752d1225dc641ef9edc"],["1573580683429945386","auto-80b8c38badf95f87dfe57e87effb"],["1579955091786571895","auto-812ee8227fa396be8929e1f72d63"],["1573577605704196211","auto-8232cc83e01a76e509cbde0eacdc"],["1573577643859648583","auto-82b4848aedd6557a18f86b11e7fc"],["1573283161276817450","auto-84158bd360287848645055587638"],["1573283174543401112","auto-84a6f754b0e7b35ccc5dee0beb1e"],["1578543335801495583","auto-8582e67ec074a19f8e32bc11e2e0"],["1575717760036507660","auto-8842e2ba723c674f2cf0a7e10537"],["1573580810873995388","auto-8e11ba5d655675decbc84fe879de"],["1573283250158174224","auto-9075c22b13a6f94af5e585be1946"],["1573577588117344369","auto-94c374c20793648e28209b765d84"],["1575717742575886437","auto-9704999ab1dcbbc1671ee31884a5"],["1573577619465568299","auto-995c9915b9ae91f9d0c850631a8e"],["1573283213219069966","auto-9989a99059b2c3a91ba390d22339"],["1575717708044046357","auto-9c9e7e328c63ca336908b58c3501"],["1575717716801626123","auto-9d58d539c68c5cdd4f437b056fae"],["1573577623815327807","auto-9ee575a4c1099854dee820fafbe5"],["1573577477584977951","auto-a0bbf1a004c105c417290e09738a"],["1573577510015213823","auto-a5a2241212a8da1c46bf0a02dd8f"],["1573580674298814565","auto-a820850cb6fc905cf0b8ea2a33f4"],["1573580725083701269","auto-a846330f3c1fffd0d7a7cd78ec0e"],["1575696353038696448","auto-a8f92bf8894e8d2d3c7a4f8e5734"],["1575696397888655374","auto-ab71ed110586d81219e3ec9e02be"],["1573580729336602665","auto-ac03001b6de6d3424ecac09bcf0e"],["1579954984001347586","auto-adb24979fac677ddd64d8fcc4d06"],["1579955096077205520","auto-b0219a682e8cbc8e2d34db36af73"],["1573580687682961539","auto-b34b0fcb61549b3f2aeb38ae064f"],["1575717720945590386","auto-b3ea0bbf3d6609c68dd0fbcaa8a8"],["1575990102310654005","auto-b62f64b4c915587271a9d6cb6c9e"],["1573283256470868081","auto-bba23f7841f9986d6efc9fcc2812"],["1573580777860632577","auto-becbaeb9db0ddca82ecf73f6ca8e"],["1573577635194343495","auto-bf5e6a29caf95122a42894cef977"],["1579208823670046772","auto-bf94c6ae3eca60ce2263f460a4d6"],["1573577486825029775","auto-c2028b9011ecc7b48c4603379091"],["1575990114968932474","auto-c74c68290eb513d1d6f2d00d0833"],["1573803428470202493","auto-c824d21b27ffda268c431f150264"],["1573577495679074365","auto-cb34d1dd1aa2995c755e4aee29cb"],["1573580678979780703","auto-cc5776afb31ef338e828ba644df0"],["1573580720784412796","auto-cf1d806bfdb272b87ddaa04fc86a"],["1573283154100355094","auto-cf34fbec9c9af111bf89e3a63a49"],["1573580712362254378","auto-cf43edc64a515bd24d9fed77f8dd"],["1575696371506225174","auto-cf6e19f65cbcdcca154020c9f68f"],["1573577557360779268","auto-d26ff627aff80a94143930f86e7c"],["1578153956478160978","auto-d2fc8e17b953ab4dc9adc27400cd"],["1573577473109794858","auto-d51b34fc5595e71600683135e27d"],["1573577570237026308","auto-d7df3a3bb12e2930ca998f28c493"],["1573580753852440678","auto-daba033181db9dc362e8958ec753"],["1579955002414334165","auto-dbe637c064591752eaf940a74561"],["1573580762106826845","auto-dc2f661ced1b6590bdbdd2b56675"],["1575717738029256747","auto-dcfba2696f5f191a2e231549e92d"],["1575696388757397568","auto-df3f589e0c3e9b50956f9cad63a1"],["1573803452054642873","auto-dfa25e24de194eea0a09c6351721"],["1573283186891554952","auto-e32e96345f0af890c7fda02a3221"],["1575696380209532999","auto-e83dcd0e371919559957d195ab5c"],["1573577500431491164","auto-f2c37a083e5890ff8e480db39536"],["1573580770616934453","auto-f392ac170c02e6435f8c395998f6"],["1575696411918344223","auto-f641477678729ef32b2fc35126a0"],["1573577614902435931","auto-f8180f4b268d15b86670f6b965cb"],["1575696365630001164","auto-f8c9ebe50b165a745f10dd80200e"],["1575696407732690975","auto-fafb619ed70f24095e11fbe13ab7"],["1573580757970984981","auto-fb768765ea44097628e880819581"],["1573803447545892945","auto-fcba093b582affc27df690bc7fa4"],["1573436431655899260","chen-zhong-jian-yue"],["1573384411477573777","hong-ye-xiao-xiao"],["1573577538880409726","jin-yan-yu-tuan"],["1573432989357179001","jin-yu-meng"],["1573384406301671469","jin-zhao-yu"],["1573650700209102929","kan-qie-yu"],["1574171515673383083","product-0320bb33"],["1573527091226615960","product-610cf1f8"],["1573650664242941987","product-67965788"],["1578438592689086565","product-797cbbf4"],["1573711840091963463","product-bbad2de1"],["1574171533067165728","product-d90278c1"],["1573650695658274897","xuan-bing-po"],["1573310452677484586","zhu-ma-zi"]]
+          
+          class ApiError(Exception):
+              def __init__(self, status):
+                  self.status = status
+          
+          def api(path, body=None):
+              headers = {'Authorization': 'Bot ' + token, 'User-Agent': 'DiscordBot (https://github.com/besideocean-blip/wwm-code-monitor, 1.0)'}
+              if body is not None:
+                  headers['Content-Type'] = 'application/json'
+              req = Request(DISCORD + path, data=json.dumps(body).encode() if body is not None else None,
+                            headers=headers, method='PATCH' if body is not None else 'GET')
+              for attempt in range(5):
+                  try:
+                      with urlopen(req, timeout=20) as response:
+                          return json.load(response)
+                  except HTTPError as exc:
+                      if exc.code != 429 or attempt == 4:
+                          raise ApiError(exc.code) from None
+                      delay = float(json.load(exc).get('retry_after', 1))
+                      if delay > 60:
+                          raise ApiError(429) from None
+                      time.sleep(delay + 0.2)
+          
+          def channel_permissions(user_id, role_ids, roles, overwrites):
+              bits = 0
+              for role in roles:
+                  if role['id'] == GUILD or role['id'] in role_ids:
+                      bits |= int(role['permissions'])
+              if bits & ADMINISTRATOR:
+                  return VIEW_CHANNEL | MANAGE_THREADS
+              everyone = next((o for o in overwrites if o['id'] == GUILD and o['type'] == 0), {})
+              bits = (bits & ~int(everyone.get('deny') or 0)) | int(everyone.get('allow') or 0)
+              allow = deny = 0
+              for o in overwrites:
+                  if o['type'] == 0 and o['id'] in role_ids:
+                      allow |= int(o.get('allow') or 0)
+                      deny |= int(o.get('deny') or 0)
+              bits = (bits & ~deny) | allow
+              member = next((o for o in overwrites if o['id'] == user_id and o['type'] == 1), {})
+              return (bits & ~int(member.get('deny') or 0)) | int(member.get('allow') or 0)
+          
+          def main():
+              user = api('/users/@me')
+              forum = api('/channels/' + FORUM)
+              if user.get('bot') is not True or forum.get('guild_id') != GUILD or forum.get('type') != 15:
+                  raise SystemExit('無法核對機器人或指定論壇。')
+              member = api(f'/guilds/{GUILD}/members/{user["id"]}')
+              roles = api(f'/guilds/{GUILD}/roles')
+              permissions = channel_permissions(user['id'], set(member['roles']), roles, forum['permission_overwrites'])
+              if not permissions & VIEW_CHANNEL or not permissions & MANAGE_THREADS:
+                  print('PERMISSION=missing: 機器人缺少查看頻道或管理討論串權限。')
+                  return
+              print('PERMISSION=confirmed: 機器人可查看論壇並管理討論串。')
+              with urlopen(CATALOG, timeout=35) as response:
+                  products = {p['id']: p for p in json.load(response)['products'] if p.get('published') and not p.get('deletedAt')}
+              if not products:
+                  raise SystemExit('公開圖鑑沒有回傳可用商品。')
+              counts = Counter()
+              for thread_id, product_id in PAIRS:
+                  product = products.get(product_id)
+                  if not product:
+                      counts['not_in_catalog'] += 1
+                      continue
+                  category = ALIASES.get(product['category'], product['category'])
+                  title = ('【' + category + '】' + product['name'])[:100]
+                  path = '/channels/' + thread_id
+                  try:
+                      thread = api(path)
+                  except ApiError as exc:
+                      counts['unavailable'] += 1
+                      print(f'未能讀取 {thread_id}（HTTP {exc.status}）')
+                      continue
+                  if thread.get('parent_id') != FORUM or thread.get('guild_id') != GUILD or thread.get('type') != 11:
+                      counts['out_of_scope'] += 1
+                      continue
+                  previous = thread['name']
+                  if previous == title:
+                      counts['already_correct'] += 1
+                      continue
+                  original = re.fullmatch(r'【([^】]+)】(.+)', previous)
+                  if not original or original[1] not in PREFIXES or not (
+                      original[2] == product['name'] or len(previous) == 100 and product['name'].startswith(original[2])
+                  ):
+                      counts['custom_title'] += 1
+                      continue
+                  archived = thread['thread_metadata']['archived']
+                  renamed = None
+                  try:
+                      renamed = api(path, {'name': title, **({'archived': False} if archived else {})})
+                  except ApiError as exc:
+                      counts['rename_failed'] += 1
+                      print(f'未能改名 {thread_id}（HTTP {exc.status}）')
+                      continue
+                  finally:
+                      if archived and renamed is not None:
+                          try:
+                              restored = api(path, {'archived': True})
+                              if not restored['thread_metadata']['archived']:
+                                  raise ValueError('archive verification failed')
+                          except (ApiError, ValueError):
+                              counts['archive_restore_failed'] += 1
+                              print(f'未能恢復封存 {thread_id}')
+                  if renamed.get('name') == title:
+                      counts['renamed'] += 1
+                      print(f'{thread_id} {previous} -> {title}')
+                  else:
+                      counts['rename_failed'] += 1
+              print('SUMMARY=' + json.dumps(counts, ensure_ascii=False, sort_keys=True))
+              if counts['archive_restore_failed']:
+                  raise SystemExit('有討論串未能恢復原封存狀態。')
+          
+          token = os.environ.get('FORUM_BOT_TOKEN', '').strip()
+          if not token:
+              raise SystemExit('GitHub 未提供既有的官網監控機器人憑證。')
+          try:
+              main()
+          except ApiError as exc:
+              raise SystemExit(f'Discord 權限核對未完成（HTTP {exc.status}）。') from None
+          PYTHON
