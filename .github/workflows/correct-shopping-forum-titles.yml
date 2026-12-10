@@ -1,6 +1,7 @@
 name: Correct WWM shopping forum titles
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - .github/workflows/correct-shopping-forum-titles.yml
@@ -16,7 +17,7 @@ jobs:
     steps:
       - name: Verify forum permissions and correct titles
         env:
-          FORUM_BOT_TOKEN: ${{ secrets.PVP_DISCORD_BOT_TOKEN || secrets.DISCORD_BOT_TOKEN }}
+          FORUM_BOT_TOKEN: ${{ secrets.SHOPPING_DISCORD_BOT_TOKEN || secrets.PVP_DISCORD_BOT_TOKEN || secrets.DISCORD_BOT_TOKEN }}
           PYTHONUNBUFFERED: '1'
         run: |
           python3 - <<'PYTHON'
@@ -152,7 +153,7 @@ jobs:
           
           token = os.environ.get('FORUM_BOT_TOKEN', '').strip()
           if not token:
-              raise SystemExit('GitHub 未提供既有的官網監控機器人憑證。')
+              raise SystemExit('GitHub 未提供商品論壇機器人憑證。請檢查 discord-production 的 SHOPPING_DISCORD_BOT_TOKEN。')
           try:
               main()
           except ApiError as exc:
