@@ -259,7 +259,10 @@ def webhooks(value):
 
 def snowflake(value):return isinstance(value,str) and re.fullmatch(r'[0-9]{17,20}',value) is not None
 
-PRODUCT_TAG_NAMES=('套裝','髮型','武器外觀','伙伴配飾','武學特效','奇術特效','坐騎','資源禮包','其他')
+PRODUCT_TAG_NAMES = (
+    '套裝', '髮型', '武器外觀', '夥伴配飾', '夥伴套裝',
+    '武學特效', '奇術特效', '坐騎', '資源禮包', '其他',
+)
 
 def forum_tag_config():
     path=Path(__file__).with_name('discord-product-tags.json')
@@ -270,13 +273,21 @@ def forum_tag_config():
     if not isinstance(channels,dict) or len(channels)>10:raise MonitorError('商品論壇標籤設定格式不正確。')
     for channel,tags in channels.items():
         if not snowflake(channel) or not isinstance(tags,dict) or set(tags)!=set(PRODUCT_TAG_NAMES) or not all(snowflake(v) for v in tags.values()) or len(set(tags.values()))!=len(PRODUCT_TAG_NAMES):
-            raise MonitorError('每個商品論壇需設定完整且不重複的九種商品類型標籤 ID。')
+               raise MonitorError('每個商品論壇需為所有商品類型設定標籤 ID，且 ID 不得重複。')
     return channels
 
-def product_tag_ids(notice,tags):
-    category=(notice.get('product') or {}).get('category','其他')
-    if category=='配飾':category='伙伴配飾'
-    name=category if category in PRODUCT_TAG_NAMES else '其他'
+def product_tag_ids(notice, tags):
+    category = (notice.get('product') or {}).get('category', '其他')
+    category = {
+        '配飾': '夥伴配飾',
+        '伙伴配飾': '夥伴配飾',
+        '寵物配飾': '夥伴配飾',
+        '伙伴套裝': '夥伴套裝',
+        '寵物套裝': '夥伴套裝',
+        '人物套裝': '套裝',
+        '外觀禮包': '資源禮包',
+    }.get(category, category)
+    name = category if category in PRODUCT_TAG_NAMES else '其他'
     return [tags[name]] if name in tags else []
 
 def forum_targets(hooks):
