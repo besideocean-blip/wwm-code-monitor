@@ -89,6 +89,7 @@ jobs:
               member = api(f'/guilds/{GUILD}/members/{user["id"]}')
               roles = api(f'/guilds/{GUILD}/roles')
               permissions = channel_permissions(user['id'], set(member['roles']), roles, forum['permission_overwrites'])
+              print('BOT=' + json.dumps({'username': user['username'], 'id': user['id'], 'view_channel': bool(permissions & VIEW_CHANNEL), 'manage_threads': bool(permissions & MANAGE_THREADS)}, ensure_ascii=False))
               if not permissions & VIEW_CHANNEL or not permissions & MANAGE_THREADS:
                   print('PERMISSION=missing: 機器人缺少查看頻道或管理討論串權限。')
                   return
