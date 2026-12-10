@@ -563,7 +563,9 @@ def deliver(token,recover_url=''):
                     return json_request(t['hook']+'/messages/'+thread_id+'?thread_id='+thread_id,method='PATCH',body=body)
                 if thread_id:query['thread_id']=thread_id
                 else:
-                    payload['thread_name']=('【'+(notice.get('product') or {}).get('category','商品')+'】'+notice['name'])[:100]
+                    category=(notice.get('product') or {}).get('category','商品')
+                    title_category='套裝' if category=='人物套裝' else category
+                    payload['thread_name']=('【'+title_category+'】'+notice['name'])[:100]
                     tags=product_tag_ids(notice,tag_config.get(t['channelId'],{}))
                     if tags:payload['applied_tags']=tags
                 return json_request(t['hook']+'?'+urllib.parse.urlencode(query),method='POST',body=payload)
