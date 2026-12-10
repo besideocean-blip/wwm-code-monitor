@@ -260,8 +260,9 @@ def webhooks(value):
 def snowflake(value):return isinstance(value,str) and re.fullmatch(r'[0-9]{17,20}',value) is not None
 
 PRODUCT_TAG_NAMES = (
-    '套裝', '髮型', '武器外觀', '夥伴配飾', '夥伴套裝',
-    '武學特效', '奇術特效', '坐騎', '資源禮包', '其他',
+    '人物套裝', '髮型', '武器外觀', '夥伴配飾', '夥伴套裝',
+    '武學特效', '奇術特效', '坐騎', '資源禮包',
+    '人物配飾', '外觀禮包', '其他',
 )
 
 def forum_tag_config():
@@ -284,8 +285,7 @@ def product_tag_ids(notice, tags):
         '寵物配飾': '夥伴配飾',
         '伙伴套裝': '夥伴套裝',
         '寵物套裝': '夥伴套裝',
-        '人物套裝': '套裝',
-        '外觀禮包': '資源禮包',
+        '套裝': '人物套裝',
     }.get(category, category)
     name = category if category in PRODUCT_TAG_NAMES else '其他'
     return [tags[name]] if name in tags else []
