@@ -6,6 +6,7 @@ on:
   push:
     paths:
       - scan_official_news.py
+      - official-pvp-backfill.json
       - test/test_official_news.py
       - .github/workflows/scan-official-news.yml
   workflow_dispatch:

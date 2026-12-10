@@ -1,0 +1,23 @@
+{
+  "requests": [
+    {
+      "request_id": "20261210-initial-balance-history",
+      "url": "https://www.wherewindsmeetgame.com/hmt/news/update/Adjustment528.html"
+    },
+    {
+      "request_id": "20261210-initial-balance-history",
+      "url": "https://www.wherewindsmeetgame.com/hmt/news/official/723update.html",
+      "title": "2.0版本調整與修復公告（7月23日）",
+      "section_title": "2.0版本調整與修復公告（7月23日）",
+      "section_date": "2026-07-23"
+    },
+    {
+      "request_id": "20261210-initial-balance-history",
+      "url": "https://www.wherewindsmeetgame.com/hmt/news/official/PathBalance1015.html"
+    },
+    {
+      "request_id": "20261210-initial-balance-history",
+      "url": "https://www.wherewindsmeetgame.com/hmt/news/official/1113PathBalance.html"
+    }
+  ]
+}

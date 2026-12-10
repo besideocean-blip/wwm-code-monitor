@@ -308,6 +308,85 @@ def new_state(articles: list[Article]) -> dict[str, Any]:
             "seen": sorted({item.key for item in articles}), "pending": {}}
 
 
+def backfill_key(request_id: str, url: str) -> str:
+    return hashlib.sha256(("pvp-history:v1:" + request_id + ":" + url).encode()).hexdigest()[:32]
+
+
+def validate_backfill_history(state: dict[str, Any]) -> None:
+    history = state.get("pvp_history", {})
+    if not isinstance(history, dict):
+        raise MonitorError("止戈歷史補發紀錄格式錯誤，保留原紀錄。")
+    for key, record in history.items():
+        try:
+            request_id, url = record["request_id"], record["url"]
+            if (not isinstance(request_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", request_id) or
+                    official_url(url,SOURCE_URL,article=True) != url or key != backfill_key(request_id,url) or
+                    not isinstance(record["title"],str) or not record["title"] or
+                    not all(re.fullmatch(r"[0-9]{17,20}",str(record.get(field,""))) for field in ["guild_id","thread_id","message_id"]) or
+                    not isinstance(record["sent_at"],str)):
+                raise ValueError
+        except (KeyError,TypeError,ValueError,MonitorError):
+            raise MonitorError("止戈歷史補發回執無法驗證，未清空或重送。") from None
+
+
+def queue_pvp_backfills(http: HTTPClient, articles: list[Article], store: GitHubIssueStore,
+                       state: dict[str,Any], requests: list[dict[str,Any]]) -> int:
+    """Queue only explicitly named historical URLs, using separate receipt keys."""
+    if not isinstance(requests,list) or len(requests)>20:
+        raise MonitorError("止戈歷史補發清單格式錯誤。")
+    validate_state(state)
+    existing = {a.url:a for a in articles}
+    created = {}
+    for spec in requests:
+        try:
+            request_id = spec["request_id"]
+            url = official_url(spec["url"],SOURCE_URL,article=True)
+            if (not isinstance(request_id,str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}",request_id) or
+                    url != spec["url"] or "/hmt/news/" not in url):
+                raise ValueError
+            for field in ["title","section_title"]:
+                if field in spec and (not isinstance(spec[field],str) or not 1 <= len(spec[field]) <= 256):
+                    raise ValueError
+            if "section_date" in spec:
+                date.fromisoformat(spec["section_date"])
+                if not spec.get("section_title"):
+                    raise ValueError
+        except (KeyError,TypeError,ValueError,MonitorError):
+            raise MonitorError("止戈歷史補發項目無法驗證。") from None
+        key = backfill_key(request_id,url)
+        if key in state.get("pvp_history",{}) or key in state["pending"] or key in created:
+            continue
+        original = existing.get(url)
+        if original is None:
+            raise MonitorError("官網列表找不到指定的歷史公告，保留原紀錄。")
+        routing = route_article(http,original,within_heading=spec.get("section_title",""))
+        if routing["kind"] == "news":
+            raise MonitorError("指定歷史公告沒有符合規則的止戈章節，未補發。")
+        if spec.get("section_date"):
+            routing["section_date"] = spec["section_date"]
+        display = Article(url,spec.get("title") or original.title,original.summary,original.published)
+        created[key] = {"article":asdict(display),"delivered_to":[],"routing":routing,"backfill_request":request_id}
+    if created:
+        state["pending"].update(created)
+        store.save(state)
+        print(f"已排入指定止戈歷史公告 {len(created)} 篇；只投遞止戈論壇。")
+    return len(created)
+
+
+def read_pvp_backfill_requests() -> list[dict[str,Any]]:
+    path = Path(__file__).with_name("official-pvp-backfill.json")
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        requests = data["requests"]
+        if not isinstance(requests,list):
+            raise ValueError
+        return requests
+    except (OSError,ValueError,KeyError,TypeError):
+        raise MonitorError("無法讀取指定止戈歷史補發清單。") from None
+
+
 def validate_state(state: Any) -> None:
     if (not isinstance(state, dict) or state.get("schema") != 1 or
             state.get("source") != SOURCE_URL or
@@ -319,14 +398,23 @@ def validate_state(state: Any) -> None:
         raise MonitorError("官網去重紀錄損壞，已停止；請保留 Issue 並檢查內容。")
     if len(state["seen"]) != len(set(state["seen"])):
         raise MonitorError("官網去重紀錄有重複識別碼，已停止。")
+    validate_backfill_history(state)
     for key, entry in state["pending"].items():
         try:
-            if not ID_PATTERN.fullmatch(key) or key in state["seen"] or not isinstance(entry, dict):
+            if not ID_PATTERN.fullmatch(key) or key in state["seen"] or key in state.get("pvp_history",{}) or not isinstance(entry, dict):
                 raise ValueError
             item = Article(**entry["article"])
             if any(not isinstance(value, str) for value in asdict(item).values()):
                 raise ValueError
-            if not item.title or item.key != key or official_url(item.url, SOURCE_URL, article=True) != item.url:
+            expected_key = item.key
+            if "backfill_request" in entry:
+                request_id = entry["backfill_request"]
+                if not isinstance(request_id,str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}",request_id):
+                    raise ValueError
+                expected_key = backfill_key(request_id,item.url)
+                if entry.get("routing",{}).get("kind") not in {"balance","sections"}:
+                    raise ValueError
+            if not item.title or expected_key != key or official_url(item.url, SOURCE_URL, article=True) != item.url:
                 raise ValueError
             date.fromisoformat(item.published)
             receipts = entry["delivered_to"]
@@ -342,6 +430,11 @@ def validate_state(state: Any) -> None:
                         not isinstance(routing.get("excerpt"), str) or len(routing["excerpt"]) > 6400):
                     raise ValueError
                 if routing["kind"] == "sections" and not routing["excerpt"]:
+                    raise ValueError
+                if "section_date" in routing:
+                    date.fromisoformat(routing["section_date"])
+            if "pvp_message" in entry:
+                if not isinstance(entry["pvp_message"],dict) or not all(re.fullmatch(r"[0-9]{17,20}",str(entry["pvp_message"].get(field,""))) for field in ["guild_id","thread_id","message_id"]):
                     raise ValueError
             if "pvp_sending" in entry and ("routing" not in entry or
                     not isinstance(entry["pvp_sending"], str) or
@@ -388,10 +481,16 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
     for state in states:
         validate_state(state)
     seen = {key for state in states for key in state["seen"]}
+    history = {}
+    for state in states:
+        for key, record in state.get("pvp_history",{}).items():
+            if key in history and history[key] != record:
+                raise MonitorError("止戈歷史補發回執有衝突，已停止並保留紀錄。")
+            history[key] = copy.deepcopy(record)
     pending: dict[str, Any] = {}
     for state in states:
         for key, entry in state["pending"].items():
-            if key in seen:
+            if key in seen or key in history:
                 continue
             if key not in pending:
                 pending[key] = copy.deepcopy(entry)
@@ -399,7 +498,7 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
             else:
                 if pending[key]["article"]["url"] != entry["article"]["url"]:
                     raise MonitorError("官網待發紀錄的網址識別衝突，已停止並保留原紀錄。")
-                for field in ["routing", "pvp_sending"]:
+                for field in ["routing", "pvp_sending", "pvp_message", "backfill_request"]:
                     if field in entry:
                         if field in pending[key] and pending[key][field] != entry[field]:
                             raise MonitorError("官網分流快照或待確認傳送有衝突，已保留原紀錄。")
@@ -413,6 +512,8 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
     merged = {"schema": 1, "source": SOURCE_URL,
               "initialized_at": states[0]["initialized_at"],
               "seen": sorted(seen), "pending": pending}
+    if history:
+        merged["pvp_history"] = history
     encode_state(merged)  # Check format and capacity before any Issue is changed.
     return merged
 
@@ -623,7 +724,7 @@ def heading_level(block: BodyBlock) -> int:
         return 5
     if re.fullmatch(r"(?:鳴金|牽絲|裂石|破竹)[·・．.]?.{1,3}(?:流派)?[：:]?", text):
         return 6
-    if re.search(r"優化|最佳化|改善|調整|修復|修正|平衡|更新|體驗", text):
+    if re.search(r"優化|最佳化|改善|改良|調整|修復|修正|平衡|更新|體驗", text):
         return 6
     return 0
 
@@ -632,16 +733,25 @@ def pvp_heading(text: str) -> bool:
     # Negations such as 非止戈 must never count as PvP confirmation.
     return (len(text) <= 55 and bool(re.search(r"止戈|\bPvP\b", text, re.I)) and
             not re.search(r"非止戈|止戈以外|止戈外|非\s*PvP|\bPvE\b|副本|非玩家", text, re.I) and
-            bool(re.search(r"優化|最佳化|改善|提升|調整|修復|修正|平衡|更新", text)))
+            bool(re.search(r"優化|最佳化|改善|改良|提升|調整|修復|修正|平衡|更新", text)))
 
 
-def extract_pvp_sections(html: str) -> str:
+def extract_pvp_sections(html: str, *, within_heading: str = "") -> str:
     parser = ArticleBodyParser()
     parser.feed(html)
     parser.close()
     parser.flush()
     if not parser.found or not parser.blocks:
         raise MonitorError("公告內文未能完整解析，保留待分流紀錄。")
+    if within_heading:
+        normalize = lambda text: re.sub(r"\s+","",text).replace("(","（").replace(")","）")
+        matches = [i for i,b in enumerate(parser.blocks) if normalize(b.text) == normalize(within_heading) and heading_level(b)]
+        if len(matches) != 1:
+            raise MonitorError("指定日期的公告章節無法唯一確認，未混用其他日期內容。")
+        start = matches[0]
+        level = heading_level(parser.blocks[start])
+        end = next((i for i in range(start+1,len(parser.blocks)) if parser.blocks[i].level and parser.blocks[i].level <= level),len(parser.blocks))
+        parser.blocks = parser.blocks[start+1:end]
     output: list[str] = []
     index = 0
     while index < len(parser.blocks):
@@ -676,7 +786,7 @@ def balance_title(title: str) -> bool:
     return "流派平衡調整公告" in re.sub(r"\s+", "", title)
 
 
-def route_article(http: HTTPClient, article: Article) -> dict[str, Any]:
+def route_article(http: HTTPClient, article: Article, *, within_heading: str = "") -> dict[str, Any]:
     dedicated = balance_title(article.title)
     if "/jm/activity/" in article.url and not dedicated:
         return {"version": 1, "kind": "news", "excerpt": ""}
@@ -684,10 +794,10 @@ def route_article(http: HTTPClient, article: Article) -> dict[str, Any]:
     # not downloaded again or backfilled into the new forum.
     try:
         raw = http.request(article.url, "官網")
-        excerpt = extract_pvp_sections(raw.decode("utf-8-sig"))
+        excerpt = extract_pvp_sections(raw.decode("utf-8-sig"),within_heading=within_heading)
     except (MonitorError, UnicodeError):
-        if not dedicated:
-            raise MonitorError("一般公告內文暫時無法核對止戈章節，保留待分流紀錄。") from None
+        if not dedicated or within_heading:
+            raise MonitorError("一般公告內文暫時無法核對指定止戈章節，保留待分流紀錄。") from None
         # The exact title alone is sufficient to route a dedicated announcement.
         # An unavailable body must never produce an invented PvP summary.
         print("::warning::流派平衡公告內文暫時無法擷取，本次只提供官方完整公告連結。")
@@ -741,6 +851,8 @@ def pvp_payload(article: Article, routing: dict[str, Any], *, test: bool = False
                                 "台港澳官方流派平衡公告" if dedicated else "台港澳官方止戈調整") + "**"
     embed = payload["embeds"][0]
     embed["description"] = clip(description, 3800)
+    if routing.get("section_date"):
+        embed["fields"][0] = {"name":"本次調整日期","value":routing["section_date"].replace("-","/"),"inline":True}
     embed["color"] = 0x55734C
     embed["footer"] = {"text": "台港澳官方網站｜止戈段落依官方章節標題摘錄"}
     return payload
@@ -797,7 +909,7 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
             # plan, including recipients already acknowledged by the old code.
             routing = entry.get("routing", {"version": 1, "kind": "news", "excerpt": ""})
             needs_forum = routing["kind"] in {"balance", "sections"}
-            if routing["kind"] != "balance":
+            if routing["kind"] != "balance" and not entry.get("backfill_request"):
                 for url, target_key in targets:
                     if target_key not in entry["delivered_to"]:
                         send(url, article)
@@ -817,7 +929,11 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
                         del entry["pvp_sending"]
                         raise
                     try:
-                        send_forum(forum, article, routing)
+                        result = send_forum(forum, article, routing)
+                        if entry.get("backfill_request"):
+                            if not isinstance(result,dict) or not all(re.fullmatch(r"[0-9]{17,20}",str(result.get(field,""))) for field in ["id","channel_id"]):
+                                raise MonitorError("歷史補發結果尚未確認，保留傳送狀態。")
+                            entry["pvp_message"] = {"guild_id":forum["guild"],"thread_id":result["channel_id"],"message_id":result["id"]}
                     except HTTPRequestError as exc:
                         if exc.status in {400,401,403,404,405,413,415,429}:
                             del entry["pvp_sending"]
@@ -826,12 +942,21 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
                     entry["delivered_to"].append(forum["key"])
                     del entry["pvp_sending"]
                     store.save(state)
-            state["seen"].append(key)
-            state["seen"].sort()
+            if entry.get("backfill_request"):
+                post = entry.get("pvp_message")
+                if not post:
+                    raise MonitorError("歷史補發缺少論壇回執，未重新建立貼文。")
+                state.setdefault("pvp_history",{})[key] = {"request_id":entry["backfill_request"],"url":article.url,"title":article.title,"sent_at":utc_now(),**post}
+            else:
+                state["seen"].append(key)
+                state["seen"].sort()
             del state["pending"][key]
             store.save(state)
             completed += 1
-            print(f"已推播：{article.published}｜{clip(article.title,120)}｜分流：{routing['kind']}")
+            if entry.get("backfill_request"):
+                print("已補發歷史公告："+article.title+"｜https://discord.com/channels/"+post["guild_id"]+"/"+post["thread_id"]+"/"+post["message_id"])
+            else:
+                print(f"已推播：{article.published}｜{clip(article.title,120)}｜分流：{routing['kind']}")
         except MonitorError as exc:
             errors.append(str(exc))
             print("::warning::" + str(exc))
@@ -866,6 +991,8 @@ def recover_pvp(http: HTTPClient, store: GitHubIssueStore, state: dict[str, Any]
     entry = state["pending"][matches[0]]
     entry["delivered_to"] = sorted(set(entry["delivered_to"] + [target["key"]]))
     del entry["pvp_sending"]
+    if entry.get("backfill_request"):
+        entry["pvp_message"] = {"guild_id":target["guild"],"thread_id":thread,"message_id":message_id}
     store.save(state)
     return "已核對止戈論壇訊息並補記回執，沒有重送；下次掃描會完成佇列。"
 
@@ -939,6 +1066,8 @@ def main() -> int:
                         message = recover_pvp(http,store,state,forum,args.recover_pvp_message_url)
                     else:
                         articles = fetch_news(http)
+                        if state is not None:
+                            queue_pvp_backfills(http,articles,store,state,read_pvp_backfill_requests())
                         message = process_scan(articles,store,state,webhooks,lambda url,a:send_discord(http,url,a),route=lambda a:route_article(http,a),forum=forum,send_forum=lambda target,a,r:send_pvp(http,target,a,r))
         print(message)
         write_summary(message)

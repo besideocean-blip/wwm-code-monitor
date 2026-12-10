@@ -58,3 +58,11 @@ python -m unittest discover -s test -p test_official_news.py
 - 流派平衡公告範例：https://www.wherewindsmeetgame.com/hmt/news/official/1113PathBalance.html
 - 一般公告內的止戈章節：https://www.wherewindsmeetgame.com/hmt/news/official/723update.html
 - Discord 論壇 Webhook：https://docs.discord.com/developers/resources/webhook#execute-webhook
+
+## 補發指定歷史公告
+
+`official-pvp-backfill.json` 列出已授權補發的網址與 request_id；每個 request_id／網址只補發一次，只發到止戈論壇。原本的官網已讀基準不變。發送完成後保留貼文與訊息 ID，重跑、排程或合併重複狀態 Issue 都不會再開一篇。
+
+持續更新的彙整公告可指定 `section_title` 和 `section_date`，只擷取該日期章節；例如 2.0 的 7 月 23 日內容。這類貼文顯示「本次調整日期」，避免與來源頁後續更新日期混淆。
+
+此次清單僅補發使用者指定的 1.7、2.0、2.3、2.4 四篇。傳送結果不明時沿用待確認保護，亦可用完整訊息連結補記回執。

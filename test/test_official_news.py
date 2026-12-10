@@ -169,4 +169,69 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(m.MonitorError):m.validate_state(self.state)
         self.assertIn(a.key,self.state['pending'])
 
+class BackfillTests(unittest.TestCase):
+    def setUp(self):
+        self.old=article('歷史一般公告','old')
+        self.a=article('流派平衡調整公告','historical')
+        self.articles=[self.old,self.a]
+        self.state=m.new_state(self.articles)
+        self.store=Store(self.state)
+        self.request={'request_id':'historical-v1','url':self.a.url}
+        self.http=HTTP('<div class="artText"><h4>提升止戈體驗</h4><p>1.官方止戈調整。</p><h4>止戈天賦與定音改良</h4><p>1.官方定音改良。</p><h4>其他調整</h4><p>無關內容</p></div>')
+        self.news=[];self.posts=[]
+    def queue(self,requests=None):
+        with contextlib.redirect_stdout(io.StringIO()):return m.queue_pvp_backfills(self.http,self.articles,self.store,self.state,requests or [self.request])
+    def scan(self,send=None):
+        def post(target,a,r):
+            self.posts.append(a.key)
+            return {'id':THREAD,'channel_id':THREAD}
+        with contextlib.redirect_stdout(io.StringIO()):return m.process_scan(self.articles,self.store,self.state,[NEWS],lambda url,a:self.news.append(a.key),route=lambda a:self.fail('historical snapshot must not be re-fetched'),forum=PVP,send_forum=send or post)
+    def test_explicit_history_is_forum_only_and_keeps_the_original_seen_baseline(self):
+        before=copy.deepcopy(self.state['seen']);self.assertEqual(self.queue(),1)
+        self.assertEqual(self.queue(),0);self.assertEqual(len(self.http.calls),1)
+        key=m.backfill_key('historical-v1',self.a.url);self.assertIn(key,self.state['pending']);self.assertEqual(self.state['seen'],before)
+        self.scan();self.assertEqual(self.news,[]);self.assertEqual(self.posts,[self.a.key]);self.assertEqual(self.state['seen'],before)
+        history=self.state['pvp_history'][key];self.assertEqual(history['thread_id'],THREAD);self.assertEqual(history['url'],self.a.url)
+        self.state=m.merge_states([m.new_state(self.articles),copy.deepcopy(self.store.saved)])
+        self.assertEqual(self.queue(),0);self.scan();self.assertEqual(self.posts,[self.a.key])
+    def test_scoped_digest_uses_only_requested_date_and_displays_that_adjustment_date(self):
+        html='<div class="artText"><h4>2.0版本調整與修復公告（8月14日）</h4><h5>提升止戈體驗</h5><p>八月內容</p><h4>2.0版本調整與修復公告（7月23日）</h4><h5>提升止戈體驗</h5><p>七月內容</p><h4>更早版本</h4><h5>提升止戈體驗</h5><p>更早內容</p></div>'
+        self.http.html=html;self.a=article('2.0版本調整與修復公告（8月14日）','historical');self.articles=[self.old,self.a]
+        spec={**self.request,'title':'2.0版本調整與修復公告（7月23日）','section_title':'2.0版本調整與修復公告（7月23日）','section_date':'2026-07-23'}
+        self.queue([spec]);entry=next(iter(self.state['pending'].values()));routing=entry['routing']
+        self.assertIn('七月內容',routing['excerpt']);self.assertNotIn('八月內容',routing['excerpt']);self.assertNotIn('更早內容',routing['excerpt'])
+        payload=m.pvp_payload(m.Article(**entry['article']),routing)
+        self.assertIn('7月23日',payload['thread_name']);self.assertEqual(payload['embeds'][0]['fields'][0],{'name':'本次調整日期','value':'2026/07/23','inline':True})
+        self.scan();self.assertEqual(self.news,[])
+    def test_missing_scope_and_non_pvp_article_are_not_silently_posted(self):
+        with self.assertRaises(m.MonitorError):self.queue([{**self.request,'section_title':'不存在的日期'}])
+        self.assertEqual(self.state['pending'],{})
+        self.a=article('一般公告','historical');self.articles=[self.old,self.a];self.http.html='<div class="artText"><p>一般內容</p></div>'
+        with self.assertRaises(m.MonitorError):self.queue()
+        self.assertEqual(self.state['pending'],{})
+    def test_history_ambiguous_send_keeps_claim_and_never_reposts_on_next_scan(self):
+        self.queue()
+        def uncertain(target,a,r):self.posts.append(a.key);raise m.MonitorError('timeout')
+        with self.assertRaises(m.MonitorError):self.scan(uncertain)
+        self.state=copy.deepcopy(self.store.saved);self.scan();self.assertEqual(self.posts,[self.a.key]);self.assertEqual(self.news,[])
+        self.assertTrue(next(iter(self.state['pending'].values()))['pvp_sending'])
+    def test_history_recovery_uses_original_snapshot_then_records_completed_history(self):
+        self.queue();key=next(iter(self.state['pending']));entry=self.state['pending'][key];entry['pvp_sending']=PVP['key']
+        payload=m.pvp_payload(m.Article(**entry['article']),entry['routing'])
+        message={'webhook_id':PVP['webhook_id'],'channel_id':THREAD,'content':payload['content'],'embeds':payload['embeds']}
+        http=HTTP(result=message)
+        m.recover_pvp(http,self.store,self.state,PVP,'https://discord.com/channels/'+PVP['guild']+'/'+THREAD+'/'+THREAD)
+        self.scan();self.assertEqual(self.posts,[]);self.assertEqual(self.news,[]);self.assertIn(key,self.state['pvp_history']);self.assertEqual(self.queue(),0)
+    def test_duplicate_states_preserve_completed_history_and_do_not_revive_old_pending(self):
+        self.queue();pending=copy.deepcopy(self.state);self.scan();completed=copy.deepcopy(self.state)
+        merged=m.merge_states([pending,completed]);self.assertEqual(merged['pending'],{});self.assertEqual(merged['pvp_history'],completed['pvp_history'])
+        original=copy.deepcopy(completed)
+        next(iter(completed['pvp_history'].values()))['thread_id']='444444444444444444'
+        with self.assertRaises(m.MonitorError):m.merge_states([completed,original])
+    def test_improvement_heading_is_captured_and_backfill_keys_remain_separate_from_source_keys(self):
+        self.queue();key=next(iter(self.state['pending']));self.assertNotEqual(key,self.a.key)
+        self.assertIn('官方定音改良',self.state['pending'][key]['routing']['excerpt'])
+        self.assertNotIn('無關內容',self.state['pending'][key]['routing']['excerpt'])
+
+
 if __name__=='__main__':unittest.main()
