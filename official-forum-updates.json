@@ -2,26 +2,30 @@
   "requests": [
     {
       "url": "https://www.wherewindsmeetgame.com/hmt/news/update/Adjustment528.html",
-      "revision": "20261210-combat-format-v2",
-      "history_request_id": "20261210-initial-balance-history"
+      "revision": "20261210-flow-cards-v3",
+      "history_request_id": "20261210-initial-balance-history",
+      "reuse_revision": "20261210-combat-format-v2"
     },
     {
       "url": "https://www.wherewindsmeetgame.com/hmt/news/official/723update.html",
       "title": "7月23日2.0版本流派平衡調整公告",
       "section_title": "2.0版本調整與修復公告（7月23日）",
       "section_date": "2026-07-23",
-      "revision": "20261210-combat-format-v2",
-      "history_request_id": "20261210-initial-balance-history"
+      "revision": "20261210-flow-cards-v3",
+      "history_request_id": "20261210-initial-balance-history",
+      "reuse_revision": "20261210-combat-format-v2"
     },
     {
       "url": "https://www.wherewindsmeetgame.com/hmt/news/official/PathBalance1015.html",
-      "revision": "20261210-combat-format-v2",
-      "history_request_id": "20261210-initial-balance-history"
+      "revision": "20261210-flow-cards-v3",
+      "history_request_id": "20261210-initial-balance-history",
+      "reuse_revision": "20261210-combat-format-v2"
     },
     {
       "url": "https://www.wherewindsmeetgame.com/hmt/news/official/1113PathBalance.html",
-      "revision": "20261210-combat-format-v2",
-      "history_request_id": "20261210-initial-balance-history"
+      "revision": "20261210-flow-cards-v3",
+      "history_request_id": "20261210-initial-balance-history",
+      "reuse_revision": "20261210-combat-format-v2"
     }
   ]
 }

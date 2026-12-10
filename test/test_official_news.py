@@ -5,6 +5,7 @@ import json
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 import scan_official_news as m
@@ -77,7 +78,7 @@ class ExtractionTests(unittest.TestCase):
         http=HTTP(error=m.MonitorError('network'))
         with self.assertRaises(m.MonitorError):m.route_article(http,article())
         with contextlib.redirect_stdout(io.StringIO()):r=m.route_article(http,article('流派平衡調整公告'))
-        self.assertEqual(r,{'version':2,'kind':'balance','excerpt':''})
+        self.assertEqual(r,{'version':3,'kind':'balance','excerpt':''})
     def test_forum_payload_is_one_thread_per_article_with_no_mentions_and_bounded_text(self):
         a=article();payload=m.pvp_payload(a,plan('sections',m.clip('⚔️'*4000,3200)))
         self.assertTrue(payload['thread_name'].endswith('｜止戈調整'));self.assertEqual(payload['allowed_mentions'],{'parse':[]})
@@ -293,7 +294,10 @@ class CombatForumTests(unittest.TestCase):
         return LiveHTTP()
 
     def refresh(self,http):
-        with contextlib.redirect_stdout(io.StringIO()):m.refresh_forum_posts(http,self.store,self.state,PVP,[self.a],[self.spec])
+        original=m.route_article
+        def legacy(*args,**kwargs):return {**original(*args,**kwargs),'version':2}
+        with mock.patch.object(m,'route_article',side_effect=legacy), contextlib.redirect_stdout(io.StringIO()):
+            m.refresh_forum_posts(http,self.store,self.state,PVP,[self.a],[self.spec])
 
     def test_refresh_edits_existing_message_once_and_preserves_history_and_baseline(self):
         before=copy.deepcopy(self.state);http=self.live_http();self.refresh(http)
@@ -352,5 +356,111 @@ class CombatForumTests(unittest.TestCase):
             state=copy.deepcopy(store.saved)
             m.process_scan([old,self.a],store,state,[NEWS],lambda *args:news.append(True),route=lambda a:self.fail('must keep snapshot'),forum=PVP,send_forum=post,finish_forum=finish)
         self.assertEqual(len(posts),1);self.assertEqual(len(news),1);self.assertEqual(state['pending'],{})
+
+class FlowCardTests(unittest.TestCase):
+    def setUp(self):
+        self.a=article('7月23日2.0版本流派平衡調整公告')
+        self.routing={'version':3,'kind':'balance','excerpt':'## **流派平衡調整**\n\n### **鳴金·虹流派：**\n\n1.「武學甲」傷害從10%提升至15%。\n\n### **鳴金·影**\n\n1.對非玩家單位傷害提升。\n\n## **提升止戈體驗**\n\n1.守關元效果調整。','section_date':'2026-07-23'}
+        self.post={'guild_id':PVP['guild'],'thread_id':THREAD,'message_id':THREAD}
+
+    def test_each_flow_has_one_colored_embed_and_shared_changes_are_separate(self):
+        cards=m.forum_cards(self.a,self.routing)
+        self.assertEqual([c['name'] for c in cards],['鳴金·虹','鳴金·影','提升止戈體驗'])
+        self.assertIn('**「武學甲」**',cards[0]['embed']['description'])
+        self.assertIn('10%',cards[0]['embed']['description']);self.assertIn('15%',cards[0]['embed']['description'])
+        self.assertIn('非玩家',cards[1]['embed']['description']);self.assertNotIn('守關元',cards[1]['embed']['description'])
+        self.assertNotEqual(cards[0]['embed']['color'],cards[2]['embed']['color'])
+        messages=m.forum_messages(self.a,self.routing);self.assertEqual(len(messages),4)
+        self.assertTrue(all(len(p['embeds'])==1 and not p['content'] for p in messages))
+        self.assertEqual(messages[0]['embeds'][0]['fields'][0]['value'],'2026/07/23')
+        self.assertEqual(m.pvp_payload(self.a,self.routing)['embeds'],messages[0]['embeds'])
+
+    def test_flow_grouping_uses_headings_and_preserves_explicit_official_scope(self):
+        r={**self.routing,'excerpt':'## **流派體驗調整**\n\n### **鳴金·虹**\n\n一般調整。\n\n## **提升止戈體驗**\n\n### **鳴金·虹**\n\n止戈專用調整。\n\n## **異常問題修復**\n\n文字提到牽絲·霖，但沒有官方流派小標題。'}
+        cards=m.forum_cards(self.a,r);flows=[c for c in cards if c['kind']=='flow']
+        self.assertEqual(len(flows),1);self.assertEqual(flows[0]['name'],'鳴金·虹')
+        self.assertIn('**流派體驗調整**',flows[0]['embed']['description'])
+        self.assertIn('**提升止戈體驗**',flows[0]['embed']['description'])
+        self.assertFalse(any(c['name']=='牽絲·霖' for c in cards))
+
+    def test_embed_limits_and_long_card_continuations_do_not_drop_text(self):
+        text='調整⚔️測試。'*1500
+        r={**self.routing,'excerpt':'## **提升止戈體驗**\n\n'+text}
+        cards=m.forum_cards(self.a,r);self.assertGreater(len(cards),1)
+        self.assertEqual(''.join(c['embed']['description'] for c in cards),text)
+        for c in cards:
+            embed=c['embed'];self.assertLessEqual(m.utf16_units(embed['description']),4096)
+            total=sum(m.utf16_units(embed[k]) for k in ['title','description'])+m.utf16_units(embed['footer']['text'])+m.utf16_units(embed['author']['name'])
+            self.assertLessEqual(total,6000)
+
+    def test_overview_links_jump_to_actual_flow_and_common_messages(self):
+        cards=m.forum_cards(self.a,self.routing);ids=[THREAD,'444444444444444441','444444444444444442','444444444444444443']
+        embed=m.forum_overview(self.a,self.routing,cards,post=self.post,ids=ids)
+        fields={f['name']:f['value'] for f in embed['fields']}
+        self.assertIn('[鳴金·虹](https://discord.com/channels/'+PVP['guild']+'/'+THREAD+'/'+ids[1]+')',fields['流派調整'])
+        self.assertIn(ids[3],fields['共通與玩法調整'])
+        self.assertTrue(all(m.utf16_units(f['value'])<=1024 for f in embed['fields']))
+
+    def migration(self, *, ambiguous=False):
+        parent=self
+        a=self.a;state=m.new_state([a]);store=Store(state)
+        original='original-history';old_revision='text-v2'
+        state['pvp_history']={m.backfill_key(original,a.url):{'request_id':original,'url':a.url,'title':a.title,'sent_at':'2026-12-10T12:00:00+00:00',**self.post}}
+        old_ids=[THREAD,'444444444444444441','444444444444444442']
+        old_key=m.hashlib.sha256((old_revision+':'+a.url).encode()).hexdigest()[:32]
+        state['forum_updates']={old_key:{'revision':old_revision,'url':a.url,'title':a.title,'complete':True,'pvp_message':self.post,'pvp_part_ids':old_ids[:]}}
+        spec={'revision':'cards-v3','url':a.url,'history_request_id':original,'reuse_revision':old_revision}
+        class API(HTTP):
+            def __init__(self):
+                super().__init__();self.next_id=555555555555555551
+                self.messages={i:{'id':i,'channel_id':THREAD,'webhook_id':PVP['webhook_id'],'content':'舊長文','embeds':[]} for i in old_ids}
+            def request(self,*args,**kwargs):
+                return b'<div class="artText"><h4>flow</h4><p>placeholder</p></div>'
+            def json(self,url,service,**kwargs):
+                self.calls.append((url,kwargs))
+                method=kwargs.get('method','GET')
+                if method=='POST':
+                    if ambiguous:raise m.MonitorError('ambiguous POST')
+                    i=str(self.next_id);self.next_id+=1
+                    self.messages[i]={'id':i,'channel_id':THREAD,'webhook_id':PVP['webhook_id'],**copy.deepcopy(kwargs['payload'])}
+                    return copy.deepcopy(self.messages[i])
+                i=url.split('/messages/')[1].split('?')[0]
+                if method=='PATCH':self.messages[i].update(copy.deepcopy(kwargs['payload']))
+                return copy.deepcopy(self.messages[i])
+        http=API()
+        def run():
+            with mock.patch.object(m,'route_article',return_value=copy.deepcopy(parent.routing)), contextlib.redirect_stdout(io.StringIO()):
+                m.refresh_forum_posts(http,store,state,PVP,[a],[spec])
+        return state,store,http,run,old_ids,old_key
+
+    def test_existing_messages_are_reused_and_repeated_scan_never_reposts_cards(self):
+        state,store,http,run,old_ids,old_key=self.migration();baseline=copy.deepcopy(state['seen']);run()
+        record=next(v for k,v in state['forum_updates'].items() if k!=old_key)
+        self.assertEqual(record['pvp_part_ids'][:3],old_ids);self.assertTrue(record['complete']);self.assertTrue(record['pvp_index_complete'])
+        self.assertEqual(state['seen'],baseline);self.assertEqual(state['pending'],{})
+        posts=[c for c in http.calls if c[1].get('method')=='POST']
+        self.assertEqual(len(posts),1);self.assertIn('thread_id='+THREAD,posts[0][0]);self.assertNotIn('thread_name',posts[0][1]['payload'])
+        self.assertFalse(any(c[1].get('method')=='DELETE' for c in http.calls))
+        self.assertIn('444444444444444441',str(http.messages[THREAD]['embeds']))
+        count=len(http.calls);run();self.assertEqual(len(http.calls),count)
+        self.assertEqual(m.merge_states([m.new_state([self.a]),store.saved])['forum_updates'],store.saved['forum_updates'])
+
+    def test_edit_rejects_a_message_from_a_different_webhook(self):
+        state,store,http,run,old_ids,old_key=self.migration();http.messages[old_ids[1]]['webhook_id']='999999999999999999'
+        with self.assertRaises(m.MonitorError):run()
+        self.assertEqual(http.messages[old_ids[1]]['content'],'舊長文')
+        self.assertFalse(any(c[1].get('method')=='POST' for c in http.calls))
+
+    def test_ambiguous_card_can_be_recovered_by_exact_embed_without_duplicates(self):
+        state,store,http,run,old_ids,old_key=self.migration(ambiguous=True)
+        with self.assertRaises(m.MonitorError):run()
+        with self.assertRaises(m.MonitorError):run()
+        self.assertEqual(sum(c[1].get('method')=='POST' for c in http.calls),1)
+        record=next(v for k,v in state['forum_updates'].items() if k!=old_key)
+        pending=m.forum_messages(self.a,self.routing)[record['pvp_part_sending']]
+        recovered='555555555555555551';http.messages[recovered]={'id':recovered,'channel_id':THREAD,'webhook_id':PVP['webhook_id'],**pending}
+        m.recover_pvp(http,store,state,PVP,'https://discord.com/channels/'+PVP['guild']+'/'+THREAD+'/'+recovered)
+        self.assertIn(recovered,record['pvp_part_ids']);self.assertNotIn('pvp_part_sending',record)
+        run();self.assertTrue(record['complete']);self.assertEqual(sum(c[1].get('method')=='POST' for c in http.calls),1)
 
 if __name__=='__main__':unittest.main()
