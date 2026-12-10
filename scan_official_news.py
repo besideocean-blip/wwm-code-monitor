@@ -934,7 +934,7 @@ def pvp_target(http: HTTPClient, value: str) -> dict[str, str] | None:
             info.get("id") != parts.path.split("/")[-2] or
             not all(re.fullmatch(r"[0-9]{17,20}", str(info.get(k, ""))) for k in ["guild_id", "channel_id"])):
         raise MonitorError("止戈論壇 Webhook 資料無法驗證，未發送訊息。")
-    print("止戈論壇 Webhook 已驗證。")
+    print("止戈論壇 Webhook 已驗證。伺服器 ID：" + info["guild_id"] + "；論壇頻道 ID：" + info["channel_id"])
     identity = "pvp-forum:" + info["guild_id"] + ":" + info["channel_id"]
     return {"url": hook + "?wait=true", "key": webhook_key(identity),
             "guild": info["guild_id"], "channel": info["channel_id"], "webhook_id": info["id"]}
@@ -1045,6 +1045,7 @@ def forum_bot_settings(http: HTTPClient, target: dict[str, Any], token: str) -> 
             if not re.fullmatch(r"[0-9]{17,20}", str(tag)):
                 raise MonitorError("更新情報標籤 ID 格式錯誤。")
             target["tags"] = [tag]
+            print("已載入論壇「更新情報」自動標籤設定。標籤 ID：" + tag)
     if not token:
         print("::notice::未提供論壇 Bot 權杖；可更新訊息內文，論壇標題編輯須由管理員操作。")
         return
