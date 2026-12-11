@@ -2,7 +2,13 @@ name: Scan WWM redemption codes
 
 on:
   schedule:
-    - cron: "16,46 * * * *"  # 每 30 分鐘；GitHub 排程可能延後
+    - cron: "7,17,27,37,47,57 * * * *"  # 每 10 分鐘；用較高頻率降低 GitHub 排程漏跑影響
+  workflow_run:
+    workflows:
+      - "Scan WWM official YouTube"
+      - "Scan WWM official news"
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       manual_codes:
