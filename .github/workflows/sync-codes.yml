@@ -1,8 +1,11 @@
 name: Scan WWM redemption codes
 
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.watchdog && 'WWM watchdog scan' || 'Scan WWM redemption codes' }}
+
 on:
   schedule:
-    - cron: "7,17,27,37,47,57 * * * *"  # 每 10 分鐘；用較高頻率降低 GitHub 排程漏跑影響
+    - cron: "7,17,27,37,47,57 * * * *"  # 每 10 分鐘；GitHub 排程漏觸發時由下方 watchdog 自癒
   workflow_run:
     workflows:
       - "Scan WWM official YouTube"
@@ -20,8 +23,14 @@ on:
         required: false
         type: boolean
         default: false
+      watchdog:
+        description: "Internal self-heal trigger"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
+  actions: write
   contents: read
   issues: write
 
@@ -32,7 +41,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     environment: discord-production
 
     steps:
@@ -60,3 +69,53 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || false }}
           BAHAMUT_SCAN_ENABLED: ${{ vars.BAHAMUT_SCAN_ENABLED || 'true' }}
           BAHAMUT_MAX_PAGES: ${{ vars.BAHAMUT_MAX_PAGES || '8' }}
+
+      - name: Self-heal if automatic scheduler goes quiet
+        if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.watchdog) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Watchdog armed: waiting 20 minutes for a newer automatic scan."
+          sleep 1200
+
+          runs_json="$(curl --fail-with-body --silent --show-error             -H "Accept: application/vnd.github+json"             -H "Authorization: Bearer $GH_TOKEN"             -H "X-GitHub-Api-Version: 2022-11-28"             "https://api.github.com/repos/$GH_REPOSITORY/actions/workflows/sync-codes.yml/runs?per_page=20")"
+
+          latest_auto_id="$(printf '%s' "$runs_json" | jq -r '
+            [
+              .workflow_runs[]
+              | select(
+                  .event != "workflow_dispatch"
+                  or .display_title == "WWM watchdog scan"
+                )
+            ][0].id // empty
+          ')"
+
+          if [[ -n "$latest_auto_id" && "$latest_auto_id" != "$CURRENT_RUN_ID" ]]; then
+            echo "A newer automatic scan already exists (#$latest_auto_id); watchdog exits."
+            exit 0
+          fi
+
+          echo "No newer automatic scan found. Triggering a watchdog recovery run."
+
+          payload='{"ref":"main","inputs":{"watchdog":"true","dry_run":"false"}}'
+
+          for attempt in 1 2 3; do
+            http_code="$(curl --silent --show-error               --output /tmp/dispatch-response.txt               --write-out "%{http_code}"               -X POST               -H "Accept: application/vnd.github+json"               -H "Authorization: Bearer $GH_TOKEN"               -H "X-GitHub-Api-Version: 2022-11-28"               "https://api.github.com/repos/$GH_REPOSITORY/actions/workflows/sync-codes.yml/dispatches"               -d "$payload")"
+
+            if [[ "$http_code" == "204" ]]; then
+              echo "Watchdog recovery run dispatched successfully."
+              exit 0
+            fi
+
+            echo "Watchdog dispatch attempt $attempt failed with HTTP $http_code."
+            cat /tmp/dispatch-response.txt || true
+            sleep 15
+          done
+
+          echo "Watchdog could not dispatch a recovery run after 3 attempts."
+          exit 1
