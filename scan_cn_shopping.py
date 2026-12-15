@@ -611,6 +611,55 @@ def maintenance(token):
         if not result.get('alreadyProcessed'):print('商品維護已完成：'+item['action']+'；排入同步 '+str(result.get('queued',0))+' 件。')
         if result.get('repaired'):print('商品圖片已修復：'+result['productId']+'｜'+result['name'])
 
+def mainland_history_page(page):
+    """Read one official archive page without applying the normal 90-day filter."""
+    wanted=SOURCE if page==1 else SOURCE+f'index_{page}.html'
+    parser=ListParser(SOURCE);parser.feed(request(wanted,max_bytes=2_000_000).decode('utf-8'))
+    if not parser.items or parser.last_page<page or parser.last_page>2000:
+        raise MonitorError(f'陸服歷史公告第 {page} 頁索引不完整，已保留進度。')
+    incomplete=False
+    def detail(item):
+        try:
+            detail=DetailParser();detail.feed(request(item['url'],max_bytes=2_000_000).decode('utf-8'))
+            title=item['title'];text=detail.text()
+            summary=item['summary']
+            # OCR is evidence for review, never for deciding a same-product merge.
+            likely_goods=bool(KEYWORDS.search(title+' '+summary)) or bool(re.search(r'版本|更新|內容一覽|内容一览',title))
+            images=list(dict.fromkeys(detail.images))
+            image_text='\n'.join(image_article_text(images[i:i+2],'chi_sim') for i in range(0,min(len(images),6),2)) if images and (not text or likely_goods and len(text)<450) else ''
+            if not text and not detail.images:
+                return None,True
+            date=detail.date or item['publishedAt']
+            if not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',date):return None,True
+            return {'url':item['url'],'title':title[:250],'date':date,'text':text[:28000],
+                    'ocr':image_text[:12000],'images':list(dict.fromkeys(detail.images))[:30]},False
+        except (MonitorError,OSError,ValueError):
+            return None,True
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results=list(pool.map(detail,parser.items[:40]))
+    articles=[doc for doc,_ in results if doc is not None]
+    incomplete=len(parser.items)>40 or any(failed for _,failed in results)
+    # A failed page is retried on the next monitor run; do not mistake it for an empty page.
+    if not articles and incomplete:raise MonitorError(f'陸服歷史公告第 {page} 頁原文暫時無法讀取。')
+    return articles,page==parser.last_page,incomplete
+
+def run_mainland_history():
+    endpoint=SITE+'/api/products/mainland-history'
+    saved=reviewed=0
+    deadline=time.monotonic()+270
+    for _ in range(8):
+        if time.monotonic()>=deadline:break
+        job=json_request(endpoint,headers={'Authorization':'Bearer '+oidc_token()})
+        page=job.get('page',0);targets=job.get('targets',[])
+        if not page or not targets:break
+        articles,last,incomplete=mainland_history_page(page)
+        result=json_request(endpoint,method='POST',
+            body={'page':page,'targets':targets,'last':last,'incomplete':incomplete,'articles':articles},
+            headers={'Authorization':'Bearer '+oidc_token()})
+        saved+=result.get('saved',0);reviewed+=result.get('review',0)
+        print(f'陸服歷史回查：第 {page} 頁，完成補錄 {saved} 件，待核對 {reviewed} 件。',file=sys.stderr)
+    return saved,reviewed
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--mode',choices=['scan','preview'],default='scan');parser.add_argument('--scope',choices=['latest','full'],default='full');args=parser.parse_args()
     try:
@@ -625,8 +674,15 @@ def main():
         for start in range(0,max(1,len(articles)),5):
             batch=json_request(SITE+'/api/products/ingest',method='POST',body={'articles':articles[start:start+5],'runId':os.environ.get('GITHUB_RUN_ID','')},headers={'Authorization':'Bearer '+token})
             for key in data:data[key]+=batch.get(key,0)
-        maintenance(token)
-        sent=deliver(token)
+        try:
+            maintenance(token)
+            sent=deliver(token)
+        finally:
+            try:
+                history_saved,history_review=run_mainland_history()
+                print(f'陸服歷史回查已執行；本批補錄 {history_saved} 件、交站主核對 {history_review} 件。')
+            except (MonitorError,OSError,ValueError) as error:
+                print('::warning::陸服歷史回查暫停，稍後接著查：'+str(error),file=sys.stderr)
         message=f'已檢查 {len(articles)} 篇購物相關公告；新增公告 {data["added"]} 篇；自動新增商品 {data.get("draftsCreated",0)} 件；自動發布 {data.get("autoPublished",0)} 件；Discord 同步 {sent} 則。'
         print(message)
         summary=os.environ.get('GITHUB_STEP_SUMMARY')
