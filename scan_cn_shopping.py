@@ -482,7 +482,7 @@ def forum_payload_before_pool_rename(notice,is_update=False,legacy=False,listing
         embed['fields']=[field for field in embed.get('fields',[]) if field['name'] not in hidden]
     return payload
 
-def forum_payload(notice,is_update=False,legacy=False,listing_dates=True):
+def forum_payload_with_description(notice,is_update=False,legacy=False,listing_dates=True):
     if (notice.get('product') or {}).get('category')=='配飾':
         notice={**notice,'product':{**notice['product'],'category':'伙伴配飾'}}
     payload=forum_payload_before_pool_rename(notice,is_update,legacy,listing_dates)
@@ -492,6 +492,12 @@ def forum_payload(notice,is_update=False,legacy=False,listing_dates=True):
     p=notice.get('product') or {};label={'武器外觀':'對應武器','武學特效':'對應武學','奇術特效':'對應奇術'}.get(p.get('category'))
     if label and p.get('baseName'):
         payload['embeds'][0]['fields'].insert(0,{'name':label,'value':p['baseName'][:80],'inline':True})
+    return payload
+
+def forum_payload(notice,is_update=False,legacy=False,listing_dates=True):
+    payload=forum_payload_with_description(notice,is_update,legacy,listing_dates)
+    for embed in payload['embeds']:
+        embed.pop('description',None)
     return payload
 
 def message_matches_payload(message,payload):
@@ -513,7 +519,7 @@ def recovery_match(message,notice):
     if any(e.get('footer',{}).get('text')==legacy for e in message.get('embeds',[])):return True
     for legacy_format,listing_dates in [(False,True),(False,False),(True,False)]:
         for update in [False,True]:
-            for formatter in [forum_payload,forum_payload_before_pool_rename,forum_payload_compact_with_notes,forum_payload_full,forum_payload_compact,forum_payload_v2_without_status,forum_payload_v2,forum_payload_v1]:
+            for formatter in [forum_payload,forum_payload_with_description,forum_payload_before_pool_rename,forum_payload_compact_with_notes,forum_payload_full,forum_payload_compact,forum_payload_v2_without_status,forum_payload_v2,forum_payload_v1]:
                 expected=formatter(notice,update,legacy_format,listing_dates)
                 if message_matches_payload(message,expected):return True
     return False
