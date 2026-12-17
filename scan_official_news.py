@@ -42,6 +42,10 @@ class MonitorError(Exception):
     """An actionable error that can be printed without leaking a token."""
 
 
+class ImageOnlyArticle(MonitorError):
+    """Visible image-only body: general news is safe, combat routing is unresolved."""
+
+
 class HTTPRequestError(MonitorError):
     def __init__(self, message: str, status: int):
         super().__init__(message)
@@ -724,6 +728,7 @@ class ArticleBodyParser(HTMLParser):
         self.block_tag = ""
         self.blocks: list[BodyBlock] = []
         self.hidden_at: list[int] = []
+        self.body_images = 0
 
     def flush(self) -> None:
         text = clean_text("".join(self.parts))
@@ -744,6 +749,11 @@ class ArticleBodyParser(HTMLParser):
                     re.search(r"display\s*:\s*none", a.get("style") or "", re.I)):
                 self.hidden_at.append(len(self.stack))
         if self.root and not self.hidden_at:
+            if (tag == "img" and "hidden" not in a and a.get("aria-hidden") != "true"
+                    and not re.search(r"display\s*:\s*none", a.get("style") or "", re.I)
+                    and any((a.get(attr) or "").strip() and not (a.get(attr) or "").strip().lower().startswith(("data:", "javascript:", "#"))
+                            for attr in ("src", "data-src", "data-original"))):
+                self.body_images += 1
             if tag in {"p", "li", "h1", "h2", "h3", "h4", "h5", "h6"}:
                 self.flush()
                 self.block_tag = tag
@@ -856,6 +866,8 @@ def extract_combat_sections(html: str, *, dedicated: bool = False,
     parser.close()
     parser.flush()
     blocks = parser.blocks
+    if parser.found and not blocks and parser.body_images:
+        raise ImageOnlyArticle("官方正文僅有圖片，無法自動確認流派與戰鬥章節。")
     if not parser.found or not blocks:
         raise MonitorError("公告內文未能完整解析，保留待分流紀錄。")
     if within_heading:
@@ -912,9 +924,18 @@ def route_article(http: HTTPClient, article: Article, *, within_heading: str = "
         raw = http.request(article.url, "官網")
         excerpt = extract_combat_sections(raw.decode("utf-8-sig"), dedicated=dedicated,
                                           within_heading=within_heading)
-    except (MonitorError, UnicodeError):
+    except ImageOnlyArticle:
+        if within_heading:
+            raise MonitorError("指定日期的公告章節為圖片，未能確認完整文字。") from None
+        if not dedicated:
+            raise
+        print("::warning::流派平衡公告正文為圖片，本次只提供官方完整公告連結。")
+        excerpt = ""
+    except (MonitorError, UnicodeError) as exc:
         if not dedicated or within_heading:
-            raise MonitorError("一般公告內文暫時無法核對流派與戰鬥章節，保留待分流紀錄。") from None
+            reason = str(exc) if isinstance(exc, MonitorError) else "官網頁面編碼無法解析。"
+            raise MonitorError("一般公告內文暫時無法核對流派與戰鬥章節，保留待分流紀錄。"
+                               + " 原因：" + reason + "｜" + article.url) from None
         # The exact title alone is sufficient to route a dedicated announcement.
         # An unavailable body must never produce an invented PvP summary.
         print("::warning::流派平衡公告內文暫時無法擷取，本次只提供官方完整公告連結。")
@@ -1352,6 +1373,7 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
         store.save(state)
     targets = [(url, webhook_key(url)) for url in webhooks]
     completed = 0
+    image_review = 0
     errors: list[str] = []
     pending_keys = sorted(state["pending"], key=lambda key: (
         state["pending"][key]["article"]["published"], state["pending"][key]["article"]["url"]))
@@ -1362,7 +1384,24 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
             if entry.get("routing_pending"):
                 if route is None:
                     raise MonitorError("有尚待分流的公告，請使用新版工作流程繼續。")
-                entry["routing"] = route(article)
+                try:
+                    entry["routing"] = route(article)
+                except ImageOnlyArticle:
+                    # The title is not a dedicated balance announcement. The
+                    # ordinary news link must not be held hostage by image OCR.
+                    # Keep unresolved forum routing in the durable queue and
+                    # acknowledge each successful ordinary-news recipient.
+                    if balance_title(article.title) or entry.get("backfill_request"):
+                        raise
+                    for url, target_key in targets:
+                        if target_key not in entry["delivered_to"]:
+                            send(url, article)
+                            entry["delivered_to"].append(target_key)
+                            store.save(state)
+                    image_review += 1
+                    print("::warning::圖片公告已確認一般公告推播回執，戰鬥章節待核對；"
+                          "未送往論壇，後續掃描會再檢查正文。｜" + article.title + "｜" + article.url)
+                    continue
                 del entry["routing_pending"]
                 store.save(state)
             # Entries queued before this upgrade keep their original delivery
@@ -1426,6 +1465,8 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
             print("::warning::" + str(exc))
     message = (f"掃描完成：官網共 {len(articles)} 篇；新增 {added} 篇；完成推播 {completed} 篇；"
                f"待發 {len(state['pending'])} 篇。")
+    if image_review:
+        message += f" 其中 {image_review} 篇圖片公告已送一般公告，僅戰鬥分流待核對。"
     if errors:
         raise MonitorError(message + "部分公告保留待重試：" + errors[0])
     return message
