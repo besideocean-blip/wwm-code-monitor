@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from html.parser import HTMLParser
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 SOURCE='https://www.yysls.cn/news/'
 SITE='https://ruanni-yanwu-teahouse.besideocean.chatgpt.site'
@@ -115,10 +117,11 @@ class ListParser(HTMLParser):
 
 class DetailParser(HTMLParser):
     def __init__(self):
-        super().__init__(convert_charrefs=True);self.stack=[];self.article_depth=None;self.parts=[];self.images=[];self.media=[];self.date='';self.in_date=False
+        super().__init__(convert_charrefs=True);self.stack=[];self.article_depth=None;self.parts=[];self.images=[];self.media=[];self.date='';self.in_date=False;self.found_article=False
     def handle_starttag(self,tag,attrs):
         a=dict(attrs);classes=(a.get('class') or '').split()
-        if 'artText' in classes or 'art-text' in classes:self.article_depth=len(self.stack)+1
+        if 'artText' in classes or 'art-text' in classes:
+            self.article_depth=len(self.stack)+1;self.found_article=True
         if tag not in VOID:self.stack.append(tag)
         if self.article_depth:
             if tag=='img' and official_image(a.get('src') or '') and not re.search(r'video_cover_default|loading|spacer',a['src'],re.I):
@@ -151,20 +154,34 @@ def request(url,method='GET',body=None,headers=None,max_bytes=8*1024*1024):
     for n in range(attempts):
         try:
             req=urllib.request.Request(url,data=payload,method=method,headers=h)
-            with urllib.request.build_opener(NoRedirect()).open(req,timeout=25) as response:raw=response.read(max_bytes+1)
+            with urllib.request.build_opener(NoRedirect()).open(req,timeout=25) as response:
+                # Bounded read() can return fewer bytes than Content-Length
+                # without raising IncompleteRead on a prematurely closed socket.
+                length=response.headers.get('Content-Length','')
+                expected=int(length) if length.isascii() and length.isdigit() and not response.headers.get('Transfer-Encoding') else None
+                if expected is not None and expected>max_bytes:raise MonitorError('來源回應超出大小限制。')
+                raw=response.read(max_bytes+1)
+                if expected is not None and len(raw)!=expected:raise http.client.IncompleteRead(raw,expected-len(raw))
             if len(raw)>max_bytes:raise MonitorError('來源回應超出大小限制。')
             return raw
         except urllib.error.HTTPError as e:
             code=e.code
             try:error_body=e.read(32768)
-            except (OSError,ValueError):error_body=b''
+            except (OSError,ValueError,http.client.HTTPException):error_body=b''
             finally:e.close()
             if method=='GET' and code in {429,500,502,503,504} and n+1<attempts:time.sleep(n+1);continue
             service,detail,api_code=response_error(url,error_body)
             raise HttpError(code,service,detail,api_code) from None
-        except (urllib.error.URLError,TimeoutError,OSError):
-            if n+1<attempts:time.sleep(n+1);continue
-            raise MonitorError('來源／同步服務連線失敗；請稍後重試。') from None
+        except (urllib.error.URLError,TimeoutError,OSError,http.client.HTTPException) as error:
+            # Only retry reads. A write can have succeeded before its response
+            # was interrupted; existing notification claims must not be replayed.
+            service=response_error(url,b'')[0]
+            reason=type(error).__name__
+            if n+1<attempts:
+                print(f'::warning::{service}讀取中斷（{reason}），第 {n+1}/{attempts} 次；自動重試。',file=sys.stderr)
+                time.sleep(2**n);continue
+            if method!='GET':raise MonitorError(f'{service}傳送結果未確認（{reason}）；未自動重送寫入請求。') from None
+            raise MonitorError(f'{service}讀取失敗（{reason}）；已完成 {attempts} 次嘗試。') from None
 
 def json_request(url,**kwargs):
     try:return json.loads(request(url,**kwargs))
@@ -172,9 +189,12 @@ def json_request(url,**kwargs):
 
 OCR_SLOTS=threading.Semaphore(2)
 
-def image_article_text(images,language='chi_tra'):
+def image_article_text(images,language='chi_tra',*,strict=False):
     """Read image-only official announcements locally; no external AI or secrets."""
-    if not images or not shutil.which('tesseract'):return ''
+    if not images:return ''
+    if not shutil.which('tesseract'):
+        if strict:raise MonitorError('圖片辨識工具不可用。')
+        return ''
     texts=[]
     for url in list(dict.fromkeys(images))[:2]:
         if not official_image(url):continue
@@ -196,40 +216,100 @@ def image_article_text(images,language='chi_tra'):
         except (MonitorError,OSError,subprocess.SubprocessError,UnicodeError) as error:
             reason='辨識逾時' if isinstance(error,subprocess.TimeoutExpired) else '圖片超過讀取上限' if '超出大小限制' in str(error) else '圖片下載或辨識失敗'
             print('::warning::'+reason+'，保留來源等待下次補查。',file=sys.stderr)
+            if strict:raise MonitorError(reason+'；未使用不完整的圖文資料。') from None
     return '\n'.join(texts)[:100000]
 
-def collect(pages=None,now=None):
+@dataclass
+class CollectionResult:
+    articles: list
+    candidates: list
+    pending: list
+    retry_full: bool
+    list_failures: int
+    detail_failures: int
+    successful_pages: int
+    successful_details: int
+
+def state_path():
+    return Path(os.environ.get('SHOPPING_RETRY_FILE','.cache/shopping-retry/state.json'))
+
+def read_recovery_state(path):
+    """Cache only public article metadata; a cache miss defaults to the usual scope."""
+    if not path.exists():return [],False
+    try:
+        data=json.loads(path.read_text(encoding='utf-8'))
+        if data['version']!=1 or not isinstance(data['retryFull'],bool) or not isinstance(data['pending'],list):raise ValueError()
+        pending=[]
+        for item in data['pending']:
+            if not isinstance(item,dict) or any(not isinstance(item.get(k),str) for k in ('url','title','summary','image','publishedAt')):raise ValueError()
+            url=source_url(item['url'])
+            if not item['title'] or not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',item['publishedAt']):raise ValueError()
+            pending.append({**{k:item[k] for k in ('title','summary','image','publishedAt')},'url':url})
+        return pending,data['retryFull']
+    except (OSError,ValueError,KeyError,TypeError,MonitorError):
+        print('::warning::補查紀錄無法讀取，改為完整補查近 90 天。',file=sys.stderr)
+        return [],True
+
+def write_recovery_state(path,pending,retry_full):
+    """Atomically checkpoint candidates before any website writes."""
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temp=path.with_suffix('.tmp')
+    temp.write_text(json.dumps({'version':1,'pending':pending,'retryFull':retry_full},ensure_ascii=False),encoding='utf-8')
+    temp.replace(path)
+
+def collect(pages=None,now=None,pending=None):
     today=(now or datetime.now(timezone(timedelta(hours=8)))).date()
-    cutoff=(today-timedelta(days=89)).isoformat();items={}
+    cutoff=(today-timedelta(days=89)).isoformat();today_iso=today.isoformat()
+    items={item['url']:item for item in (pending or []) if cutoff<=item['publishedAt']<=today_iso}
+    if pending and len(items)<len(pending):
+        print('::warning::部分待補查來源已超出既有 90 天收集範圍。',file=sys.stderr)
+    list_failures=successful_pages=0
     for base in [SOURCE,'https://www.wherewindsmeetgame.com/hmt/news/']:
         for page in range(1,(pages or 100)+1):
             url=base if page==1 else base+f'index_{page}.html'
-            parser=ListParser(base);parser.feed(request(url).decode('utf-8'))
-            if not parser.items:raise MonitorError('公告列表未解析出項目，可能版型改變。')
+            try:
+                parser=ListParser(base);parser.feed(request(url).decode('utf-8'));parser.close()
+                if not parser.items:raise MonitorError('公告列表未解析出項目，可能版型改變。')
+                if any(not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',item['publishedAt']) for item in parser.items):
+                    raise MonitorError('公告列表日期未解析。')
+            except (MonitorError,OSError,UnicodeError) as error:
+                list_failures+=1
+                print(f'::warning::公告列表暫時無法讀取：{base} 第 {page} 頁（{type(error).__name__}）；下一次完整補查。',file=sys.stderr)
+                break
+            successful_pages+=1
             for item in parser.items:
-                if not item['publishedAt']:raise MonitorError('公告列表日期未解析，未送出不完整結果。')
-                if cutoff<=item['publishedAt']<=today.isoformat():items[item['url']]=item
+                if cutoff<=item['publishedAt']<=today_iso:items[item['url']]=item
             print('公告翻頁：'+base+' 第 '+str(page)+' 頁',file=sys.stderr)
             if all(i['publishedAt']<cutoff for i in parser.items) or page>=parser.last_page:break
         else:
-            if pages is None:raise MonitorError('公告超過安全翻頁上限，未宣稱完整涵蓋 90 天。')
+            if pages is None:
+                list_failures+=1
+                print('::warning::公告超過安全翻頁上限，保留完整補查標記。',file=sys.stderr)
     def detail(item):
-        parser=DetailParser();parser.feed(request(item['url']).decode('utf-8'))
-        text=parser.text();method='html'
-        if not text and parser.images:
-            text=image_article_text(parser.images,'chi_sim' if 'www.yysls.cn/' in item['url'] else 'chi_tra')
-            if text:method='image-ocr'
-        unavailable=not text
-        if unavailable:
-            print('::warning::公告無標準內文，保留商品摘要供手動整理：'+item['url'],file=sys.stderr)
-            text=item['summary']
-        if not shopping_article(item['title']+'\n'+text):return None
-        item={**item,'text':text,'contentUnavailable':unavailable,'contentMethod':method,'publishedAt':parser.date or item['publishedAt'],'media':parser.media[:80]}
-        if not cutoff<=item['publishedAt']<=today.isoformat():return None
-        if parser.images:item['image']=parser.images[0]
-        return item
-    with ThreadPoolExecutor(max_workers=6) as pool:result=list(pool.map(detail,items.values()))
-    return sorted([i for i in result if i],key=lambda i:(i['publishedAt'],i['url']))
+        try:
+            parser=DetailParser();parser.feed(request(item['url']).decode('utf-8'));parser.close()
+            if not parser.found_article:raise MonitorError('官網未回傳可辨識的公告內文。')
+            text=parser.text();method='html'
+            if not text and parser.images:
+                text=image_article_text(parser.images,'chi_sim' if 'www.yysls.cn/' in item['url'] else 'chi_tra',strict=True)
+                if text:method='image-ocr'
+            unavailable=not text
+            if unavailable:
+                print('::warning::公告無標準內文，保留商品摘要供手動整理：'+item['url'],file=sys.stderr)
+                text=item['summary']
+            if not shopping_article(item['title']+'\n'+text):return None,False
+            article={**item,'text':text,'contentUnavailable':unavailable,'contentMethod':method,'publishedAt':parser.date or item['publishedAt'],'media':parser.media[:80]}
+            if not cutoff<=article['publishedAt']<=today_iso:return None,False
+            if parser.images:article['image']=parser.images[0]
+            return article,False
+        except (MonitorError,OSError,UnicodeError) as error:
+            print(f'::warning::公告原文待補查：{item["url"]}（{type(error).__name__}）；未提交不完整公告。',file=sys.stderr)
+            return None,True
+    candidates=list(items.values())
+    with ThreadPoolExecutor(max_workers=6) as pool:results=list(pool.map(detail,candidates))
+    articles=sorted([article for article,failed in results if article is not None],key=lambda i:(i['publishedAt'],i['url']))
+    failures=[item for item,(_,failed) in zip(candidates,results) if failed]
+    return CollectionResult(articles,candidates,failures,bool(list_failures),list_failures,len(failures),successful_pages,len(candidates)-len(failures))
 
 def oidc_token():
     url=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL','');token=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN','')
@@ -632,8 +712,8 @@ def mainland_history_page(page):
             # OCR is evidence for review, never for deciding a same-product merge.
             likely_goods=bool(KEYWORDS.search(title+' '+summary)) or bool(re.search(r'版本|更新|內容一覽|内容一览',title))
             images=list(dict.fromkeys(detail.images))
-            image_text='\n'.join(image_article_text(images[i:i+2],'chi_sim') for i in range(0,min(len(images),6),2)) if images and (not text or likely_goods and len(text)<450) else ''
-            if not text and not detail.images:
+            image_text='\n'.join(image_article_text(images[i:i+2],'chi_sim',strict=True) for i in range(0,min(len(images),6),2)) if images and (not text or likely_goods and len(text)<450) else ''
+            if not detail.found_article or not text and not detail.images:
                 return None,True
             date=detail.date or item['publishedAt']
             if not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',date):return None,True
@@ -664,6 +744,9 @@ def run_mainland_history():
             headers={'Authorization':'Bearer '+oidc_token()})
         saved+=result.get('saved',0);reviewed+=result.get('review',0)
         print(f'陸服歷史回查：第 {page} 頁，完成補錄 {saved} 件，待核對 {reviewed} 件。',file=sys.stderr)
+        if incomplete:
+            print('::warning::歷史公告仍有待補查項目，保留頁面進度，下次繼續。',file=sys.stderr)
+            break
     return saved,reviewed
 
 def main():
@@ -672,14 +755,27 @@ def main():
         recover_url=os.environ.get('RECOVER_MESSAGE_URL','').strip()
         if recover_url and args.mode=='scan':
             deliver(oidc_token(),recover_url);return 0
-        print('收集範圍：'+('兩服最新公告（各兩頁）' if args.scope=='latest' else '兩服近 90 天完整補查'),file=sys.stderr)
-        articles=collect(pages=2 if args.scope=='latest' else None)
+        path=state_path()
+        pending,retry_full=read_recovery_state(path) if args.mode=='scan' else ([],False)
+        full=args.scope=='full' or retry_full
+        print('收集範圍：'+('兩服近 90 天完整補查' if full else '兩服最新公告（各兩頁）')+f'；上次待補查 {len(pending)} 篇',file=sys.stderr)
+        result=collect(pages=None if full else 2,pending=pending)
+        articles=result.articles
+        partial=bool(result.list_failures or result.detail_failures)
+        coverage=f'公告列表失敗 {result.list_failures} 處；原文待補查 {result.detail_failures} 篇。'
         if args.mode=='preview':
-            print(json.dumps({'count':len(articles),'articles':[{'title':a['title'],'url':a['url'],'publishedAt':a['publishedAt']} for a in articles]},ensure_ascii=False,indent=2));return 0
+            print(json.dumps({'count':len(articles),'partial':partial,'pendingCount':result.detail_failures,'listFailures':result.list_failures,'articles':[{'title':a['title'],'url':a['url'],'publishedAt':a['publishedAt']} for a in articles]},ensure_ascii=False,indent=2));return 1 if partial else 0
+        # Until every ingest batch is acknowledged, keep all candidates for replay.
+        # Replaying official sources uses the existing source-level deduplication.
+        write_recovery_state(path,result.candidates,result.retry_full)
+        if partial and not result.successful_details and (result.candidates or not result.successful_pages):
+            raise MonitorError('公告來源全部暫時無法核對；已保留補查紀錄。'+coverage)
         token=oidc_token();data={'added':0,'draftsCreated':0,'autoPublished':0}
         for start in range(0,max(1,len(articles)),5):
             batch=json_request(SITE+'/api/products/ingest',method='POST',body={'articles':articles[start:start+5],'runId':os.environ.get('GITHUB_RUN_ID','')},headers={'Authorization':'Bearer '+token})
             for key in data:data[key]+=batch.get(key,0)
+        write_recovery_state(path,result.pending,result.retry_full)
+        if partial:print('::warning::本次部分完成；'+coverage+' 已保留補查紀錄，下一次執行自動續查。',file=sys.stderr)
         try:
             maintenance(token)
             sent=deliver(token)
@@ -693,7 +789,8 @@ def main():
         print(message)
         summary=os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:
-            with open(summary,'a',encoding='utf-8') as f:f.write('## 兩服商品前瞻\n\n✅ '+message+'\n\n新商品會自動加入圖鑑並推播；資料標示自動整理，管理者可後續修正。\n')
+            status='⚠️ 部分完成，待補查' if partial else '✅ 掃描完成'
+            with open(summary,'a',encoding='utf-8') as f:f.write('## 兩服商品前瞻\n\n'+status+'\n\n'+message+'\n\n'+coverage+'\n\n新商品會自動加入圖鑑並推播；資料標示自動整理，管理者可後續修正。\n')
         return 0
     except MonitorError as e:
         print('ERROR: '+str(e),file=sys.stderr);return 1
