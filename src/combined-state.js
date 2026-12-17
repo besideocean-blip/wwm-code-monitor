@@ -3,11 +3,12 @@ import { YAR_URL, normalizeCode, reconcileSourceState } from "./monitor.js";
 function history(previous) {
   return new Set([
     ...(previous?.seenCodes ?? []),
+    ...(previous?.expiredCodes ?? []),
     ...(previous?.codes ?? []).map((entry) => entry.code),
   ].map(normalizeCode));
 }
 
-export function reconcileAutomaticState(previous, { yarEntries, bahamut }, now) {
+export function reconcileAutomaticState(previous, { yarEntries, yarMetadata, bahamut }, now) {
   let state = { ...previous, codes: previous?.codes ?? [] };
   const seen = history(previous);
   const expired = new Set((previous?.expiredCodes ?? []).map(normalizeCode));
@@ -19,6 +20,7 @@ export function reconcileAutomaticState(previous, { yarEntries, bahamut }, now) 
     const result = reconcileSourceState(previous, yarEntries, now, YAR_URL);
     state = { ...state, ...result.state };
     yarFirstRun = result.firstRun;
+    if (yarMetadata) state.yar = { ...yarMetadata, lastCheckedAt: now };
     const entries = result.newActive.filter((entry) => !seen.has(normalizeCode(entry.code)));
     if (entries.length) announcements.push({ source: "yar", entries, url: YAR_URL });
     for (const entry of yarEntries) {

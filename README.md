@@ -8,7 +8,7 @@ PC Gamer and Arlen remain disabled.
 
 ## Features
 
-- Reads YAR's public active/expired lists and Bahamut's new reply floors every 30 minutes.
+- Reads YAR's public active/expired lists and Bahamut's new reply floors on the existing 10-minute schedule (subject to GitHub delays).
 - Compares codes with the state stored in a GitHub Issue.
 - Keeps the existing green Discord cards, titles, one-code-per-line layout and timestamps.
 - Adds a source link and a reply-floor footer to Bahamut cards.
@@ -87,10 +87,10 @@ See `discord-report-worker/README.md` for Worker setup.
 
 ## Schedule
 
-The workflow is scheduled every 30 minutes, at minutes 17 and 47:
+The workflow is scheduled every 10 minutes, at minutes 7, 17, 27, 37, 47 and 57, with the existing watchdog:
 
 ```yaml
-cron: "17,47 * * * *"
+cron: "7,17,27,37,47,57 * * * *"
 ```
 
 GitHub Actions interprets this schedule in UTC, which is eight hours behind Taiwan time.
@@ -109,6 +109,25 @@ Optional repository Actions variables:
 | --- | --- | --- |
 | `BAHAMUT_SCAN_ENABLED` | `true` | Set to `false` to keep YAR only. |
 | `BAHAMUT_MAX_PAGES` | `8` | Catch-up page limit, from 1 to 12. A limit/fetch/parse failure leaves the cursor unchanged. |
+
+## YAR freshness and recovery
+
+The scanner checks the [public API](https://codes.yar.gg/api/codes) and the
+[current production Worker](https://codes-backend-prod.wwmcodes.workers.dev/v1/codes)
+in parallel. The old non-production Worker is no longer used because it can return
+obsolete lists with a successful HTTP status. The newest validated result wins;
+the public page's embedded JSON is a third fallback if neither API works or
+equal-timestamp API results disagree. No third-party scripts are executed.
+
+The source's own update timestamp (not the fetch time) is verified. Missing,
+future, regressed, maintenance and possibly stale (over seven days) snapshots are
+rejected. An unchanged timestamp within seven days is allowed, because no new
+codes may have been published. The last accepted source timestamp is saved with
+the existing Issue, only after notification succeeds. Older data never overwrites it.
+Logs and Actions summaries show the chosen endpoint, source timestamp, active/
+expired counts and any endpoint warnings. If all YAR paths fail, the independent
+Bahamut source can still notify and save its progress, but the job reports failure
+rather than falsely reporting a healthy scan. No new secrets are required.
 
 ## Bahamut Scope and Limitations
 

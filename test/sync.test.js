@@ -74,6 +74,8 @@ test("long multi-code replies respect the 2000-character content limit without l
   assert.deepEqual(visibleCodes, entries.map((entry) => entry.code));
 });
 
+const sourceUpdatedAt = new Date().toISOString();
+
 function installEnvironment(t, overrides) {
   const values = {
     GH_REPOSITORY: "example/repo", GH_STATE_TOKEN: "test-only-token",
@@ -105,7 +107,7 @@ test("preview reads source content but never writes state or calls Discord", asy
     if (options.method && options.method !== "GET") mutations.push(String(url));
     const host = new URL(url).hostname;
     if (host === "api.github.com") return Response.json([issue]);
-    if (host === "codes.yar.gg") return Response.json({ active: [{ code: "SK6HFW6T3T" }], expired: [] });
+    if (host === "codes.yar.gg" || host === "codes-backend-prod.wwmcodes.workers.dev") return Response.json({ updatedAt: sourceUpdatedAt, active: [{ code: "SK6HFW6T3T" }], expired: [] });
     if (host === "forum.gamer.com.tw") return new Response("blocked", { status: 403 });
     throw new Error("Unexpected request");
   });
@@ -133,7 +135,7 @@ test("a normal automatic run posts Bahamut text with previews suppressed before 
   t.mock.method(globalThis, "fetch", async (url, options = {}) => {
     const host = new URL(url).hostname;
     if (host === "api.github.com" && !options.method) return Response.json([issue]);
-    if (host === "codes.yar.gg") return Response.json({ active: [{ code: "KNOWN2026" }], expired: [] });
+    if (host === "codes.yar.gg" || host === "codes-backend-prod.wwmcodes.workers.dev") return Response.json({ updatedAt: sourceUpdatedAt, active: [{ code: "KNOWN2026" }], expired: [] });
     if (host === "forum.gamer.com.tw") return new Response(`
       <section data-sn="10363"><a data-floor="363"></a><article><div class="c-article__content">謝謝</div></article></section>
       <section data-sn="10364"><a data-floor="364"></a><article><div class="c-article__content">sk6hfw6t3t</div></article></section>`);
@@ -166,8 +168,8 @@ test("YAR automatic announcements carry the code in normal message content", asy
   t.mock.method(globalThis, "fetch", async (url, options = {}) => {
     const host = new URL(url).hostname;
     if (host === "api.github.com" && !options.method) return Response.json([issue]);
-    if (host === "codes.yar.gg") return Response.json({
-      active: [{ code: "KNOWN2026" }, { code: "SK6HFW6T3T" }], expired: [],
+    if (host === "codes.yar.gg" || host === "codes-backend-prod.wwmcodes.workers.dev") return Response.json({
+      updatedAt: sourceUpdatedAt, active: [{ code: "KNOWN2026" }, { code: "SK6HFW6T3T" }], expired: [],
     });
     if (host === "discord.com") {
       messages.push(JSON.parse(options.body));
@@ -230,7 +232,7 @@ test("initialization sends only text and a masked link without announcing existi
   t.mock.method(globalThis, "fetch", async (url, options = {}) => {
     const host = new URL(url).hostname;
     if (host === "api.github.com" && !options.method) return Response.json([]);
-    if (host === "codes.yar.gg") return Response.json({ active: [{ code: "KNOWN2026" }], expired: [] });
+    if (host === "codes.yar.gg" || host === "codes-backend-prod.wwmcodes.workers.dev") return Response.json({ updatedAt: sourceUpdatedAt, active: [{ code: "KNOWN2026" }], expired: [] });
     if (host === "discord.com") {
       messages.push(JSON.parse(options.body));
       return new Response(null, { status: 204 });
@@ -246,4 +248,64 @@ test("initialization sends only text and a masked link without announcing existi
   assert.ok(messages[0].content.endsWith(`[YAR 兌換碼清單](${YAR_URL})`));
   assert.equal(messages[0].embeds, undefined);
   assert.equal(messages[0].flags, 4);
+});
+
+test("the production source recovers three missing codes, preserves deduplication, and records freshness", async (t) => {
+  installEnvironment(t, { BAHAMUT_SCAN_ENABLED: "false" });
+  const codes = ["DQYCJCKJED", "JIANGNAN25", "ESWAQTKQXF"];
+  let saved = previous;
+  const messages = [];
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const host = new URL(url).hostname;
+    if (host === "api.github.com" && !options.method) {
+      return Response.json([{ ...issue, body: `<!-- wwm-code-state:start -->\n\`\`\`json\n${JSON.stringify(saved)}\n\`\`\`\n<!-- wwm-code-state:end -->` }]);
+    }
+    if (host === "codes.yar.gg") return new Response("unavailable", { status: 503 });
+    if (host === "codes-backend-prod.wwmcodes.workers.dev") return Response.json({
+      updatedAt: sourceUpdatedAt,
+      active: ["KNOWN2026", ...codes].map((code) => ({ code })),
+      expired: [{ code: "OLD2026" }],
+    });
+    if (host === "discord.com") {
+      messages.push(JSON.parse(options.body).content);
+      return new Response(null, { status: 204 });
+    }
+    if (host === "api.github.com" && options.method === "PATCH") {
+      saved = JSON.parse(JSON.parse(options.body).body.match(/\`\`\`json\s*([\s\S]*?)\s*\`\`\`/)[1]);
+      return Response.json({ number: 1 });
+    }
+    throw new Error("Unexpected request");
+  });
+  await main();
+  assert.equal(messages.length, 1);
+  for (const code of codes) {
+    assert.ok(messages[0].includes(code));
+    assert.ok(saved.seenCodes.includes(code));
+  }
+  assert.doesNotMatch(messages[0], /KNOWN2026|OLD2026/);
+  assert.equal(saved.yar.sourceUpdatedAt, sourceUpdatedAt);
+  assert.equal(saved.yar.endpoint, "production Worker");
+  assert.deepEqual(saved.bahamut, previous.bahamut);
+  await main();
+  assert.equal(messages.length, 1);
+});
+
+test("a source outage is visible even if Bahamut succeeds, preserving old YAR state", async (t) => {
+  installEnvironment(t, {});
+  let saved;
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const host = new URL(url).hostname;
+    if (host === "api.github.com" && !options.method) return Response.json([issue]);
+    if (host === "codes.yar.gg" || host === "codes-backend-prod.wwmcodes.workers.dev") return new Response("unavailable", { status: 503 });
+    if (host === "forum.gamer.com.tw") return new Response(`<section data-sn="10363"><a data-floor="363"></a><article><div class="c-article__content">謝謝</div></article></section>`);
+    if (host === "api.github.com" && options.method === "PATCH") {
+      saved = JSON.parse(JSON.parse(options.body).body.match(/\`\`\`json\s*([\s\S]*?)\s*\`\`\`/)[1]);
+      return Response.json({ number: 1 });
+    }
+    throw new Error("Unexpected request");
+  });
+  await assert.rejects(main(), /YAR unavailable or stale/);
+  assert.equal(saved.scannedSourceUrl, previous.scannedSourceUrl);
+  assert.deepEqual(saved.codes, previous.codes);
+  assert.equal(saved.bahamut.lastFloor, 363);
 });

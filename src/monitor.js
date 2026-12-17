@@ -8,7 +8,11 @@ const PC_GAMER_HOST = "www.pcgamer.com";
 const YAR_URL = "https://codes.yar.gg/";
 const YAR_API_URL = "https://codes.yar.gg/api/codes";
 const YAR_API_HOST = "codes.yar.gg";
-const YAR_FALLBACK_URL = "https://codes-backend.wwmcodes.workers.dev/v1/codes";
+// The site's public JavaScript now points to the production Worker. The old
+// non-prod hostname still responds, but serves an obsolete November snapshot.
+const YAR_PRODUCTION_URL = "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes";
+const YAR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const YAR_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 
@@ -264,7 +268,8 @@ async function fetchEntriesFromSource(source, fetchImpl = fetch) {
       redirect: "manual",
       headers: {
         "accept-language": source.language,
-        "user-agent": "WWM-Code-Monitor/2.2",
+        "user-agent": "WWM-Code-Monitor/2.3",
+        ...source.headers,
       },
       signal: AbortSignal.timeout(15_000),
     });
@@ -321,25 +326,106 @@ export function fetchSourceText(source, fetchImpl = fetch) {
   return fetchEntriesFromSource({ ...source, parse: (body) => body }, fetchImpl);
 }
 
-export async function fetchYarEntries(fetchImpl = fetch) {
+// The public page also contains the same structured lists in an inline script.
+// Read only the three JSON literals, never execute third-party JavaScript.
+export function parseYarPublicPage(html) {
+  const literals = {};
+  for (const name of ["codeEntries", "archivedExpiredCodeEntries", "appliedCodesUpdatedAt", "serverCodesStatus"]) {
+    const pattern = new RegExp(`^\\s*let ${name}\\s*=\\s*(.+);\\s*$`, "m");
+    const matches = [...html.matchAll(new RegExp(pattern.source, "gm"))];
+    if (matches.length !== 1) throw new Error(`YAR public page is missing a unique ${name} literal`);
+    literals[name] = JSON.parse(matches[0][1]);
+  }
+  return {
+    active: literals.codeEntries,
+    expired: literals.archivedExpiredCodeEntries,
+    updatedAt: literals.appliedCodesUpdatedAt,
+    maintenance: literals.serverCodesStatus?.maintenance,
+  };
+}
+
+function yarTimestamp(value, label) {
+  const parsed = typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)
+    ? Date.parse(value) : NaN;
+  if (!Number.isFinite(parsed)) throw new Error(`YAR ${label} timestamp missing or invalid`);
+  return parsed;
+}
+
+export function validateYarSnapshot(payload, { now = Date.now(), previousUpdatedAt } = {}) {
+  const updated = yarTimestamp(payload?.updatedAt, "source");
+  const previous = previousUpdatedAt == null ? null : yarTimestamp(previousUpdatedAt, "saved source");
+  if (updated > now + YAR_FUTURE_TOLERANCE_MS) throw new Error("YAR source timestamp is in the future");
+  if (previous !== null && updated < previous) {
+    throw new Error(`YAR source timestamp regressed: ${payload.updatedAt} < ${previousUpdatedAt}`);
+  }
+  if (now - updated > YAR_MAX_AGE_MS) {
+    throw new Error(`YAR source may be stale: last updated ${payload.updatedAt} (over 7 days)`);
+  }
+  if (payload.maintenance?.active === true) throw new Error("YAR source is in maintenance");
+  const entries = parseYarCodesPayload(payload);
+  return {
+    entries, updatedAt: new Date(updated).toISOString(),
+    activeCount: entries.filter((item) => item.status === "active").length,
+    expiredCount: entries.filter((item) => item.status === "expired").length,
+  };
+}
+
+function fingerprint(snapshot) {
+  return snapshot.entries.map(({ code, status }) => `${code}:${status}`).sort().join(",");
+}
+
+export async function fetchYarSnapshot(fetchImpl = fetch, options = {}) {
   const failures = [];
-  for (const [url, host] of [
-    [YAR_API_URL, YAR_API_HOST],
-    [YAR_FALLBACK_URL, new URL(YAR_FALLBACK_URL).hostname],
-  ]) {
+  const candidates = [
+    { label: "public API", url: YAR_API_URL, parse: JSON.parse },
+    { label: "production Worker", url: YAR_PRODUCTION_URL, parse: JSON.parse },
+  ];
+  const read = async ({ label, url, parse }) => {
+    const result = await fetchEntriesFromSource({
+      name: `YAR ${label}`, url, host: new URL(url).hostname,
+      language: "en-US,en;q=0.9",
+      headers: { accept: label === "public page" ? "text/html" : "application/json", "cache-control": "no-cache" },
+      parse: (body) => validateYarSnapshot(parse(body), options),
+    }, fetchImpl);
+    return { ...result, source: label, url };
+  };
+  const results = await Promise.allSettled(candidates.map(read));
+  const snapshots = [];
+  for (const [index, result] of results.entries()) {
+    if (result.status === "fulfilled") snapshots.push(result.value);
+    else failures.push(`${candidates[index].label}: ${result.reason?.message ?? "read failed"}`);
+  }
+  snapshots.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  let selected = snapshots[0];
+  const conflict = snapshots.length === 2 && selected.updatedAt === snapshots[1].updatedAt &&
+    fingerprint(selected) !== fingerprint(snapshots[1]);
+  if (conflict) failures.push("YAR APIs disagree at the same update timestamp");
+  if (!selected || conflict) {
     try {
-      return await fetchEntriesFromSource({
-        name: "Yar",
-        url,
-        host,
-        language: "en-US,en;q=0.9",
-        parse: (body) => parseYarCodesPayload(JSON.parse(body)),
-      }, fetchImpl);
+      const page = await read({ label: "public page", url: YAR_URL, parse: parseYarPublicPage });
+      if (conflict) {
+        // A page older than the conflicting APIs cannot resolve their disagreement.
+        if (Date.parse(page.updatedAt) < Date.parse(selected.updatedAt) ||
+            (page.updatedAt === selected.updatedAt && !snapshots.some((item) => fingerprint(item) === fingerprint(page)))) {
+          throw new Error("public page does not resolve API disagreement");
+        }
+      }
+      selected = page;
     } catch (error) {
-      failures.push(error.message);
+      failures.push(`public page: ${error.message}`);
+      throw new Error(failures.join("; "));
     }
   }
-  throw new Error(failures.join("; "));
+  for (const item of snapshots) {
+    if (Date.parse(item.updatedAt) < Date.parse(selected.updatedAt)) {
+      failures.push(`${item.source} returned older data (${item.updatedAt}); ignored`);
+    }
+  }
+  return { ...selected, warnings: failures };
+}
+
+export async function fetchYarEntries(fetchImpl = fetch, options = {}) {
+  return (await fetchYarSnapshot(fetchImpl, options)).entries;
 }
 
 export function fetchPcGamerEntries() {

@@ -188,9 +188,10 @@ test("YAR falls back to its other public endpoint when the first endpoint is una
   const entries = await fetchYarEntries(async (url) => {
     urls.push(String(url));
     return urls.length === 1 ? new Response("blocked", { status: 503 })
-      : Response.json({ active: [{ code: "SK6HFW6T3T" }], expired: [] });
+      : Response.json({ updatedAt: new Date().toISOString(), active: [{ code: "SK6HFW6T3T" }], expired: [] });
   });
   assert.equal(urls[0], "https://codes.yar.gg/api/codes");
   assert.equal(urls.length, 2);
+  assert.equal(urls[1], "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes");
   assert.deepEqual(entries, [{ code: "SK6HFW6T3T", status: "active" }]);
 });

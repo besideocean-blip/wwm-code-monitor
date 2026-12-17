@@ -5,6 +5,9 @@ import {
   parseBahamutThread,
   parsePcGamerArticle,
   parseYarCodesPayload,
+  validateYarSnapshot,
+  fetchYarSnapshot,
+  parseYarPublicPage,
   reconcileSourceState,
   reconcileState,
   YAR_URL,
@@ -260,4 +263,88 @@ test("expired source codes are removed from stored state", () => {
     result.state.codes.map((entry) => entry.code),
     ["KNOWN2026"],
   );
+});
+
+const now = Date.parse("2026-12-17T05:30:00Z");
+const latest = "2026-12-16T21:59:27.663Z";
+const old = "2026-11-03T18:08:48.265Z";
+const stalePayload = { updatedAt: old, active: [{ code: "OBSOLETE2026" }], expired: [{ code: "JIANGNAN25" }] };
+const currentPayload = {
+  updatedAt: latest, active: ["DQYCJCKJED", "JIANGNAN25", "ESWAQTKQXF"].map((code) => ({ code })),
+  expired: [{ code: "OBSOLETE2026" }],
+};
+const primary = "https://codes.yar.gg/api/codes";
+const production = "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes";
+const html = (payload) => `<script>
+    let codeEntries = ${JSON.stringify(payload.active)};
+    let archivedExpiredCodeEntries = ${JSON.stringify(payload.expired)};
+    let appliedCodesUpdatedAt = ${JSON.stringify(payload.updatedAt)};
+    let serverCodesStatus = ${JSON.stringify({ maintenance: payload.maintenance })};
+  </script>`;
+
+test("rejects stale, regressed, missing, future and maintenance snapshots", () => {
+  assert.throws(() => validateYarSnapshot(stalePayload, { now }), /stale/);
+  assert.throws(() => validateYarSnapshot(currentPayload, { now, previousUpdatedAt: "2026-12-17T00:00:00Z" }), /regressed/);
+  assert.throws(() => validateYarSnapshot({ ...currentPayload, updatedAt: null }, { now }), /timestamp/);
+  assert.throws(() => validateYarSnapshot({ ...currentPayload, updatedAt: "2026-12-18T00:00:00Z" }, { now }), /future/);
+  assert.throws(() => validateYarSnapshot({ ...currentPayload, maintenance: { active: true } }, { now }), /maintenance/);
+});
+
+test("the same source timestamp is valid while within the freshness limit, not confused with no new codes", () => {
+  assert.equal(validateYarSnapshot(currentPayload, { now, previousUpdatedAt: latest }).updatedAt, latest);
+});
+
+test("current production Worker replaces the obsolete hostname and wins over stale primary", async () => {
+  const urls = [];
+  const result = await fetchYarSnapshot(async (url) => {
+    urls.push(String(url));
+    return Response.json(String(url) === primary ? stalePayload : currentPayload);
+  }, { now });
+  assert.deepEqual(urls, [primary, production]);
+  assert.equal(result.source, "production Worker");
+  assert.equal(result.updatedAt, latest);
+  assert.equal(result.activeCount, 3);
+  assert.deepEqual(result.entries.filter((item) => item.status === "active").map((item) => item.code),
+    ["DQYCJCKJED", "JIANGNAN25", "ESWAQTKQXF"]);
+  assert.match(result.warnings[0], /stale/);
+});
+
+test("newer valid snapshot wins even when both APIs respond successfully", async () => {
+  const result = await fetchYarSnapshot(async (url) => Response.json(String(url) === primary
+    ? { ...currentPayload, updatedAt: "2026-12-15T00:00:00Z", active: [{ code: "OBSOLETE2026" }] }
+    : currentPayload), { now });
+  assert.equal(result.source, "production Worker");
+  assert.match(result.warnings[0], /older data/);
+});
+
+test("checks the public page JSON when neither API is usable", async () => {
+  const result = await fetchYarSnapshot(async (url) => String(url) === YAR_URL
+    ? new Response(html(currentPayload)) : new Response("unavailable", { status: 503 }), { now });
+  assert.equal(result.source, "public page");
+  assert.equal(result.activeCount, 3);
+  assert.equal(result.warnings.length, 2);
+  assert.deepEqual(parseYarPublicPage(html(currentPayload)), { ...currentPayload, maintenance: undefined });
+  assert.throws(() => parseYarPublicPage(html(currentPayload).replace("let codeEntries", "let renamedCodes")));
+});
+
+test("rejects JSON-shaped stale replies from every source", async () => {
+  await assert.rejects(fetchYarSnapshot(async (url) => String(url) === YAR_URL
+    ? new Response(html(stalePayload)) : Response.json(stalePayload), { now }), /stale/);
+});
+
+test("same timestamp disagreement must be resolved by public page data", async () => {
+  let pageRead = false;
+  const result = await fetchYarSnapshot(async (url) => {
+    if (String(url) === YAR_URL) {
+      pageRead = true;
+      return new Response(html(currentPayload));
+    }
+    return Response.json(String(url) === primary ? currentPayload :
+      { ...currentPayload, active: [{ code: "DIFFERENT2026" }] });
+  }, { now });
+  assert.equal(pageRead, true);
+  assert.equal(result.source, "public page");
+  await assert.rejects(fetchYarSnapshot(async (url) => String(url) === YAR_URL
+    ? new Response(html(stalePayload))
+    : Response.json(String(url) === primary ? currentPayload : { ...currentPayload, active: [{ code: "DIFFERENT2026" }] }), { now }), /disagree/);
 });

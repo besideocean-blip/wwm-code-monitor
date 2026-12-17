@@ -1,6 +1,6 @@
 import {
   YAR_URL,
-  fetchYarEntries,
+  fetchYarSnapshot,
   normalizeCode,
 } from "./monitor.js";
 import { fetchBahamutReplies } from "./bahamut.js";
@@ -269,7 +269,7 @@ function isSourceScanEnabled() {
 }
 
 export async function scanSources(previousState, {
-  fetchYar = fetchYarEntries,
+  fetchYar = () => fetchYarSnapshot(fetch, { previousUpdatedAt: previousState?.yar?.sourceUpdatedAt }),
   fetchBahamut = fetchBahamutReplies,
   bahamutEnabled = process.env.BAHAMUT_SCAN_ENABLED !== "false",
   maxPages = Number(process.env.BAHAMUT_MAX_PAGES || 8),
@@ -281,18 +281,30 @@ export async function scanSources(previousState, {
       run: () => fetchBahamut(previousState?.bahamut, { maxPages }),
     }] : []),
   ];
-  const output = { yarEntries: null, bahamut: null, failures: [] };
+  const output = { yarEntries: null, yarMetadata: null, bahamut: null, failures: [], warnings: [] };
   const results = await Promise.allSettled(sources.map((source) => source.run()));
   for (const [index, result] of results.entries()) {
     const source = sources[index];
     if (result.status === "fulfilled") {
-      output[source.key] = result.value;
-      console.log(`${source.name} source loaded.`);
+      if (source.key === "yarEntries" && !Array.isArray(result.value)) {
+        const { entries, updatedAt, source: endpoint, url, activeCount, expiredCount, warnings } = result.value;
+        output.yarEntries = entries;
+        output.yarMetadata = { sourceUpdatedAt: updatedAt, endpoint, url, activeCount, expiredCount };
+        output.warnings.push(...warnings.map((warning) => `YAR: ${warning}`));
+        console.log(`YAR source loaded: ${endpoint} (${url}); updated ${updatedAt}; ${activeCount} active, ${expiredCount} expired.`);
+      } else {
+        output[source.key] = result.value;
+        console.log(`${source.name} source loaded.`);
+      }
     } else {
       const message = `${source.name}: ${result.reason?.message ?? "source read failed"}`;
       output.failures.push(message);
       console.warn(`Source failed: ${message}`);
     }
+  }
+  for (const warning of [...output.failures, ...output.warnings]) {
+    // Visible annotation even if the other endpoint/source recovered successfully.
+    console.warn(`::warning::${warning.replace(/[\r\n]/g, " ")}`);
   }
   if (!output.yarEntries && !output.bahamut) {
     throw new Error(`All configured sources failed; state unchanged. ${output.failures.join(" | ")}`);
@@ -307,11 +319,16 @@ async function writeScanSummary(snapshot, result, dryRun) {
     `## 兌換碼掃描${dryRun ? "（預覽，不發送、不寫入）" : ""}`,
     "",
     `- YAR：${snapshot.yarEntries ? `讀取成功，${snapshot.yarEntries.filter((item) => item.status === "active").length} 組可用碼` : "讀取失敗，保留原紀錄"}`,
+    ...(snapshot.yarMetadata ? [
+      `- YAR 來源：${snapshot.yarMetadata.endpoint} — ${snapshot.yarMetadata.url}`,
+      `- YAR 資料更新時間（UTC）：${snapshot.yarMetadata.sourceUpdatedAt}`,
+      `- YAR 已失效碼：${snapshot.yarMetadata.expiredCount} 組`,
+    ] : []),
     `- 巴哈：${snapshot.bahamut ? `讀取成功，${snapshot.bahamut.pagesRead} 頁，最新第 ${snapshot.bahamut.lastFloor} 樓` : "未讀取成功或已停用，保留原進度"}`,
     `- 本次${dryRun ? "預計" : "待"}通知：${count} 組`,
     `- YAR 基準：${result.yarFirstRun ? newBaseline : "未變更"}`,
     `- 巴哈基準：${result.bahamutFirstRun ? newBaseline : "未變更"}`,
-    ...snapshot.failures.map((message) => `- 注意：${message.replace(/[\r\n]/g, " ")}`),
+    ...[...snapshot.failures, ...snapshot.warnings].map((message) => `- 注意：${message.replace(/[\r\n]/g, " ")}`),
     "",
   ];
   console.log(lines.join("\n"));
@@ -359,7 +376,10 @@ export async function main() {
   encodeState(result.state);
   await writeScanSummary(snapshot, result, dryRun);
 
-  if (dryRun) return;
+  if (dryRun) {
+    if (!snapshot.yarEntries) throw new Error("YAR unavailable or stale; preview incomplete.");
+    return;
+  }
 
   if (!stored.state?.initialized) {
     const title = "兌換碼監控已建立";
@@ -370,10 +390,15 @@ export async function main() {
   }
   for (const announcement of result.announcements) {
     await postCodeMessages(webhookUrls, "發現新兌換碼", announcement.entries, announcement);
+    console.log(`Announced ${announcement.source}: ${announcement.entries.map((entry) => entry.code).join(", ")}`);
   }
   // Keep the previous cursor/seen history if Discord fails, so a later scan retries.
   await saveState(repository, githubToken, stored.issue, result.state);
   console.log("Source sync complete; state saved.");
+  // Preserve a successful Bahamut update, but never report a failed YAR scan
+  // as healthy just because the independent source worked.
+  if (!snapshot.yarEntries) throw new Error("YAR unavailable or stale; successful Bahamut progress saved, YAR state unchanged.");
+
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
