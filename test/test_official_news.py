@@ -79,6 +79,23 @@ class ExtractionTests(unittest.TestCase):
         with self.assertRaises(m.MonitorError):m.route_article(http,article())
         with contextlib.redirect_stdout(io.StringIO()):r=m.route_article(http,article('流派平衡調整公告'))
         self.assertEqual(r,{'version':3,'kind':'balance','excerpt':''})
+    def test_image_only_body_detected_without_mistaking_hidden_or_external_images(self):
+        html = '<div class="artText"><h4></h4><p><img src="https://r.res.easebar.com/poster.png" alt="繁中"></p></div>'
+        with self.assertRaises(m.ImageOnlyArticle):
+            m.route_article(HTTP(html), article())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(m.route_article(HTTP(html), article('流派平衡調整公告')),
+                             {'version': 3, 'kind': 'balance', 'excerpt': ''})
+        for html in ('<img src="banner.png"><div class="artText"></div>',
+                     '<div class="artText"><img src="hidden.png" hidden></div>',
+                     '<div class="artText"><div hidden><img src="hidden.png"></div></div>',
+                     '<div class="artText"><img src="data:image/png;base64,abc"></div>'):
+            with self.assertRaises(m.MonitorError) as ctx:
+                m.route_article(HTTP(html), article())
+            self.assertNotIsInstance(ctx.exception, m.ImageOnlyArticle)
+    def test_image_with_visible_combat_text_uses_normal_routing(self):
+        html = '<div class="artText"><img src="poster.png"><h4>戰鬥調整</h4><p>官方內容</p></div>'
+        self.assertEqual(m.route_article(HTTP(html), article())['kind'], 'sections')
     def test_forum_payload_is_one_thread_per_article_with_no_mentions_and_bounded_text(self):
         a=article();payload=m.pvp_payload(a,plan('sections',m.clip('⚔️'*4000,3200)))
         self.assertTrue(payload['thread_name'].endswith('｜止戈調整'));self.assertEqual(payload['allowed_mentions'],{'parse':[]})
@@ -149,6 +166,36 @@ class QueueTests(unittest.TestCase):
             return plan('news')
         with self.assertRaises(m.MonitorError):self.scan([self.old,a,b],route=router)
         self.assertEqual(self.sent,[b.key]);self.assertTrue(self.state['pending'][a.key]['routing_pending']);self.assertIn(b.key,self.state['seen'])
+    def test_image_news_sent_once_then_combat_routing_retried_without_redelivery(self):
+        image = article('圖片公告', 'image')
+        other = article('正常公告', 'normal')
+        def router(a):
+            if a.key == image.key:
+                raise m.ImageOnlyArticle('image')
+            return plan('news')
+        result = self.scan([self.old, image, other], route=router)
+        self.assertIn('圖片公告已送一般公告', result)
+        self.assertCountEqual(self.sent, [image.key, other.key])
+        self.assertEqual(self.forum_sent, [])
+        self.assertTrue(self.store.saved['pending'][image.key]['routing_pending'])
+        self.assertEqual(self.store.saved['pending'][image.key]['delivered_to'], [m.webhook_key(NEWS)])
+        self.state = copy.deepcopy(self.store.saved)
+        self.scan([self.old, image, other], route=router)
+        self.assertCountEqual(self.sent, [image.key, other.key])
+        self.state = copy.deepcopy(self.store.saved)
+        self.scan([self.old, image, other], route=lambda a:plan('sections', '官方戰鬥調整'))
+        self.assertCountEqual(self.sent, [image.key, other.key])
+        self.assertEqual(self.forum_sent, [image.key])
+        self.assertIn(image.key, self.state['seen'])
+        self.assertEqual(self.state['pending'], {})
+    def test_image_news_delivery_failure_stays_a_real_error(self):
+        a = article('圖片公告')
+        def route(a): raise m.ImageOnlyArticle('image')
+        def send(*args): raise m.MonitorError('Discord failed')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(m.MonitorError):
+            m.process_scan([self.old, a], self.store, self.state, [NEWS], send, route=route)
+        self.assertEqual(self.store.saved['pending'][a.key]['delivered_to'], [])
+        self.assertTrue(self.store.saved['pending'][a.key]['routing_pending'])
     def test_upgrade_preserves_legacy_pending_recipient_receipts(self):
         a=article();self.state['pending'][a.key]={'article':m.asdict(a),'delivered_to':[m.webhook_key(NEWS)]}
         self.scan([self.old,a],route=lambda a:self.fail('legacy route must remain'))
