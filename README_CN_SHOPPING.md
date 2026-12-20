@@ -18,7 +18,7 @@
 2. 為此論壇建立 Webhook。
 3. 到 GitHub Settings → Environments → discord-production，設定 `CN_SHOPPING_DISCORD_WEBHOOK_URLS`。多個論壇以換行分開，最多 10 個。
 4. 保留台港澳公告使用的 `OFFICIAL_DISCORD_WEBHOOK_URLS`；商品監控不會使用該密鑰。
-5. 商品類型標籤使用「套裝、髮型、武器外觀、伙伴配飾、武學特效、奇術特效、坐騎、資源禮包、其他」。建立後，將各標籤 ID 依論壇頻道 ID 填入 `discord-product-tags.json` 的 `channels`。所有 ID 都是公開識別碼，不是權杖。綁定完成前不啟用發文必選標籤。
+5. 商品類型標籤使用「人物套裝、髮型、人物配飾、武器外觀、夥伴配飾、夥伴套裝、武學特效、奇術特效、游光、坐騎、外觀禮包、資源禮包、其他」。建立後，將各標籤 ID 依論壇頻道 ID 填入 `discord-product-tags.json` 的 `channels`。所有 ID 都是公開識別碼，不是權杖。綁定完成前不啟用發文必選標籤。
 
 新商品會依網站分類帶入一個標籤；一般「特效」或其他未列類型歸「其他」。既有商品首篇更新保留原論壇標籤，不會清空自選標籤。Webhook 無法建立論壇標籤或修改既有貼文的標籤，這兩項需在 Discord 管理端完成；未完成綁定時，日誌明示尚未啟用，不宣稱已套用標籤。
 

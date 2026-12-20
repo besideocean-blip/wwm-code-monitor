@@ -200,5 +200,14 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(scanner.read_recovery_state(path),([],False))
 
 
+class ProductTagTest(unittest.TestCase):
+    def test_youguang_resolves_to_the_forum_specific_tag(self):
+        tags = scanner.forum_tag_config()['1573175558924140596']
+        self.assertEqual(scanner.product_tag_ids({'product': {'category': '游光'}}, tags), ['1584189498642665522'])
+        self.assertEqual(scanner.product_tag_ids({'product': {'category': '遊光'}}, tags), ['1584189498642665522'])
+        self.assertEqual(scanner.product_tag_ids({'product': {'category': '奇術特效'}}, tags), [tags['奇術特效']])
+        self.assertEqual(scanner.product_tag_ids({'product': {'category': '游光'}}, {}), [])
+
+
 if __name__ == '__main__':
     unittest.main()
