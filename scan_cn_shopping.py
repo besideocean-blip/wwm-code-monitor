@@ -77,6 +77,15 @@ def version_image_reference(title):
         re.search(r'(?:全新|返場|返场)外[觀观]一[覽览]', title))
 
 
+def mainland_update_reference(item):
+    """Mirror the site's dated official CN version-update poster role."""
+    if not item['url'].startswith('https://www.yysls.cn/news/update/'):
+        return False
+    title=re.sub(r'\s+','',unicodedata.normalize('NFKC',item['title']))
+    m=re.fullmatch(r'(\d{1,2})月(\d{1,2})日\d+(?:\.\d+){1,3}[A-Z]?版本.{0,80}更新公告',title,re.I)
+    return bool(m and not re.search(r'修[復复正]|[調调]整|[優优]化',title) and 1<=int(m[1])<=12 and 1<=int(m[2])<=31)
+
+
 def shopping_article(text):
     product=r'外[观觀]|套[装裝]|[时時][装裝]|[发髮]型|[战戰]令|[礼禮]包|商城|特效|配[饰飾]|坐[骑騎]'
     sale=r'上架|上新|上[线線]|登[场場]|推出|返[场場]|[开開]售|[贩販]售|[发發]售|[购購][买買得入]|[兑兌][换換]|抽取|抽[奖獎]|售[价價]|[优優]惠[价價]'
@@ -298,16 +307,28 @@ def collect(pages=None,now=None,pending=None):
             parser=DetailParser();parser.feed(request(item['url']).decode('utf-8'));parser.close()
             if not parser.found_article:raise MonitorError('官網未回傳可辨識的公告內文。')
             text=parser.text();method='html'
-            reference=version_image_reference(item['title'])
+            cn_reference=mainland_update_reference(item)
+            reference=version_image_reference(item['title']) or cn_reference
             # Version overview posters are reference-only on the site. Preserve
             # their official URL/media even when the introduction has no sale
             # words, and don't require OCR to recognize an image-only reference.
             if reference and not text and not parser.images:
                 raise MonitorError('版本圖片公告未取得內文或圖片。')
-            if not reference and not text and parser.images:
+            failed_ocr=False
+            if cn_reference and parser.images:
+                try:
+                    ocr=image_article_text(parser.images,'chi_sim',strict=True)
+                    if ocr:
+                        text=(text+'\n'+ocr).strip()[:100000];method='image-ocr'
+                except (MonitorError,OSError,UnicodeError,subprocess.SubprocessError):
+                    # The URL and genuine image remain useful for manual pairing.
+                    # Keep this evidence for retry rather than dropping the reference.
+                    failed_ocr=True
+                    print('::warning::陸服版本長圖辨識待補查：'+item['url'],file=sys.stderr)
+            elif not reference and not text and parser.images:
                 text=image_article_text(parser.images,'chi_sim' if 'www.yysls.cn/' in item['url'] else 'chi_tra',strict=True)
                 if text:method='image-ocr'
-            unavailable=not text
+            unavailable=not text or failed_ocr
             if unavailable:
                 print('::warning::公告無標準內文，保留商品摘要供手動整理：'+item['url'],file=sys.stderr)
                 text=item['summary']
@@ -315,7 +336,7 @@ def collect(pages=None,now=None,pending=None):
             article={**item,'text':text,'contentUnavailable':unavailable,'contentMethod':method,'publishedAt':parser.date or item['publishedAt'],'media':parser.media[:80]}
             if not cutoff<=article['publishedAt']<=today_iso:return None,False
             if parser.images:article['image']=parser.images[0]
-            return article,False
+            return article,failed_ocr
         except (MonitorError,OSError,UnicodeError) as error:
             print(f'::warning::公告原文待補查：{item["url"]}（{type(error).__name__}）；未提交不完整公告。',file=sys.stderr)
             return None,True
