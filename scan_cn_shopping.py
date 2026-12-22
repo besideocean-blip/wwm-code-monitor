@@ -21,6 +21,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 from html.parser import HTMLParser
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -68,6 +69,13 @@ def source_url(value):
     valid=(u.netloc=='www.yysls.cn' and re.fullmatch(r'/news/(?:official|update|activity)/\d{8}/[\w-]+\.html',u.path)) or (u.netloc=='www.wherewindsmeetgame.com' and re.fullmatch(r'/hmt/news/official/[\w-]+\.html',u.path))
     if u.scheme!='https' or not valid:raise MonitorError('公告出現未支援的來源網址。')
     return urllib.parse.urlunsplit(('https',u.netloc,u.path,'',''))
+
+def version_image_reference(title):
+    """Match the website's reference role; mixed main/reference titles stay ambiguous."""
+    title = re.sub(r'\s+', '', unicodedata.normalize('NFKC', title))
+    return bool(re.search(r'版本[內内]容一[覽览]', title)) and not bool(
+        re.search(r'(?:全新|返場|返场)外[觀观]一[覽览]', title))
+
 
 def shopping_article(text):
     product=r'外[观觀]|套[装裝]|[时時][装裝]|[发髮]型|[战戰]令|[礼禮]包|商城|特效|配[饰飾]|坐[骑騎]'
@@ -290,14 +298,20 @@ def collect(pages=None,now=None,pending=None):
             parser=DetailParser();parser.feed(request(item['url']).decode('utf-8'));parser.close()
             if not parser.found_article:raise MonitorError('官網未回傳可辨識的公告內文。')
             text=parser.text();method='html'
-            if not text and parser.images:
+            reference=version_image_reference(item['title'])
+            # Version overview posters are reference-only on the site. Preserve
+            # their official URL/media even when the introduction has no sale
+            # words, and don't require OCR to recognize an image-only reference.
+            if reference and not text and not parser.images:
+                raise MonitorError('版本圖片公告未取得內文或圖片。')
+            if not reference and not text and parser.images:
                 text=image_article_text(parser.images,'chi_sim' if 'www.yysls.cn/' in item['url'] else 'chi_tra',strict=True)
                 if text:method='image-ocr'
             unavailable=not text
             if unavailable:
                 print('::warning::公告無標準內文，保留商品摘要供手動整理：'+item['url'],file=sys.stderr)
                 text=item['summary']
-            if not shopping_article(item['title']+'\n'+text):return None,False
+            if not reference and not shopping_article(item['title']+'\n'+text):return None,False
             article={**item,'text':text,'contentUnavailable':unavailable,'contentMethod':method,'publishedAt':parser.date or item['publishedAt'],'media':parser.media[:80]}
             if not cutoff<=article['publishedAt']<=today_iso:return None,False
             if parser.images:article['image']=parser.images[0]
