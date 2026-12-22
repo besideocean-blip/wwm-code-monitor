@@ -170,6 +170,30 @@ class CollectionTest(unittest.TestCase):
         self.assertFalse(scanner.version_image_reference('2.3版本內容一覽及全新外觀一覽'))
         self.assertFalse(scanner.version_image_reference('2.3版本調整與修復公告'))
 
+    @patch.object(scanner, 'image_article_text', return_value='商城 长图 凌波踏月')
+    def test_mainland_update_reference_retained_and_ocr_used_for_matching(self,image):
+        cn=CN+'update/20261217/poster.html'
+        title='12月18日2.9.5C版本「清秋乐游原」更新公告'
+        html=f'<div class="artText"><p>维护说明</p><img src="{IMAGE}"></div>'.encode()
+        result=self.collect({CN:listing(cn,title),HMT:listing(B),cn:html,B:detail()})
+        ref=next(a for a in result.articles if a['url']==cn)
+        self.assertEqual(ref['contentMethod'],'image-ocr')
+        self.assertIn('凌波踏月',ref['text'])
+        self.assertFalse(ref['contentUnavailable'])
+        image.assert_called_once_with([IMAGE],'chi_sim',strict=True)
+        self.assertFalse(scanner.mainland_update_reference(item(cn,'12月18日2.9.5C版本在线修复公告')))
+
+    @patch.object(scanner, 'image_article_text', side_effect=scanner.MonitorError('OCR failed'))
+    def test_mainland_poster_failure_keeps_source_and_retries(self,image):
+        cn=CN+'update/20261217/poster.html'
+        title='12月18日2.9.5C版本「清秋乐游原」更新公告'
+        html=f'<div class="artText"><img src="{IMAGE}"></div>'.encode()
+        result=self.collect({CN:listing(cn,title),HMT:listing(B),cn:html,B:detail()})
+        ref=next(a for a in result.articles if a['url']==cn)
+        self.assertTrue(ref['contentUnavailable'])
+        self.assertEqual(ref['image'],IMAGE)
+        self.assertEqual([a['url'] for a in result.pending],[cn])
+
     def test_invalid_detail_does_not_become_falsely_complete(self):
         result = self.collect({CN: listing(A), HMT: listing(B), A: b'<html>service unavailable</html>', B: detail()})
         self.assertEqual([x['url'] for x in result.pending], [A])
