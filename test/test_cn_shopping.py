@@ -142,6 +142,34 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual([x['url'] for x in result.pending], [A])
         image.assert_called_once_with([IMAGE], 'chi_sim', strict=True)
 
+    @patch.object(scanner, 'image_article_text', side_effect=AssertionError('reference-only posters need no OCR'))
+    def test_version_overview_with_maintenance_intro_is_retained(self, image):
+        title='「海岱有朋來」10月15日2.3版本內容一覽'
+        html=f'<div class="artText"><p>遊俠親啟：東風樓將進行維護更新。</p><img src="{IMAGE}"></div>'.encode()
+        self.assertFalse(scanner.shopping_article(title+'維護更新'))
+        result=self.collect({CN: listing(A, '維護公告'), HMT: listing(B,title), A: detail('維護公告'), B: html})
+        self.assertEqual([x['url'] for x in result.articles],[B])
+        self.assertEqual(result.articles[0]['media'][0]['url'],IMAGE)
+        self.assertFalse(result.articles[0]['contentUnavailable'])
+        self.assertEqual(result.pending,[])
+        image.assert_not_called()
+
+    @patch.object(scanner, 'image_article_text', side_effect=AssertionError('reference-only posters need no OCR'))
+    def test_image_only_reference_and_empty_reference_retry(self,image):
+        html=f'<div class="artText"><img src="{IMAGE}"></div>'.encode()
+        result=self.collect({CN: listing(A,'2.5版本内容一览'),HMT: listing(B,'2.5 版本內容一覽'),A:html,B:detail('')})
+        self.assertEqual([x['url'] for x in result.articles],[A])
+        self.assertTrue(result.articles[0]['contentUnavailable'])
+        self.assertEqual(result.articles[0]['image'],IMAGE)
+        self.assertEqual([x['url'] for x in result.pending],[B])
+        image.assert_not_called()
+
+    def test_version_role_matches_site_and_keeps_mixed_titles_ambiguous(self):
+        self.assertTrue(scanner.version_image_reference('2.3 版 本 內 容 一 覽'))
+        self.assertTrue(scanner.version_image_reference('2.3版本内容一览'))
+        self.assertFalse(scanner.version_image_reference('2.3版本內容一覽及全新外觀一覽'))
+        self.assertFalse(scanner.version_image_reference('2.3版本調整與修復公告'))
+
     def test_invalid_detail_does_not_become_falsely_complete(self):
         result = self.collect({CN: listing(A), HMT: listing(B), A: b'<html>service unavailable</html>', B: detail()})
         self.assertEqual([x['url'] for x in result.pending], [A])
