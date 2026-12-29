@@ -2,7 +2,7 @@
 
 This project monitors Where Winds Meet redemption codes with GitHub Actions, a GitHub Issue, a Discord Webhook, and a Cloudflare Worker.
 
-The automatic scanner uses [codes.yar.gg](https://codes.yar.gg/) and the
+The automatic scanner supports [WWM Codes for Discord](https://codes.yar.gg/discord) as an opt-in replacement for direct YAR requests. By default it uses [codes.yar.gg](https://codes.yar.gg/) and the
 [latest replies in the Bahamut code thread](https://forum.gamer.com.tw/C.php?bsn=75703&snA=388&last=1).
 PC Gamer and Arlen remain disabled.
 
@@ -10,7 +10,7 @@ PC Gamer and Arlen remain disabled.
 
 - Reads YAR's public active/expired lists and Bahamut's new reply floors on the existing 10-minute schedule (subject to GitHub delays).
 - Compares codes with the state stored in a GitHub Issue.
-- Keeps the existing green Discord cards, titles, one-code-per-line layout and timestamps.
+- Keeps the existing plain-text Discord announcements, titles and one-code-per-line layout.
 - Adds a source link and a reply-floor footer to Bahamut cards.
 - Deduplicates codes across YAR, Bahamut and manual reports, including previously expired codes.
 - Removes codes marked as confirmed expired by the site from the Issue state. A player's personal "used" marker does not mean a code is expired.
@@ -144,7 +144,49 @@ trigger GitHub notifications. Repeated outages retain a visible degraded
 summary but do not repeat failure emails; recovery resets the alert interval.
 If all sources fail, no cursor, timestamp or known code is advanced; only
 health metadata is saved. Discord and state write failures still fail normally.
-No new secrets are required.
+Direct web mode needs no new secrets.
+
+## YAR Discord intake (opt-in)
+
+Use the official fan-project bot invite on https://codes.yar.gg/discord. Create a
+dedicated private server text channel, separated from your public webhook
+destinations. Configure `/wwm-setup` in **new message per batch** mode, preferably
+English, and leave the mention role unset. Do not enable the continuously edited
+24-hour message mode: the receiver uses new-message IDs.
+
+A separate Discord bot that you control reads this channel through Discord's
+official REST API. It needs only View Channel and Read Message History on the
+intake channel (not Administrator, Send Messages or access to general chat).
+Enable Message Content Intent in its Developer Portal if required. Do not use
+a personal Discord user token or the WWM Codes bot's token.
+
+In GitHub Settings -> Environments -> discord-production:
+
+- Add environment secret `YAR_DISCORD_READER_TOKEN` (your dedicated reader bot token).
+- Add variable `YAR_DISCORD_CHANNEL_ID` (the private text channel ID).
+- **Do not switch the production mode yet.** Manually run Scan WWM redemption codes
+  with `dry_run=true` and `yar_discord_preview=true`. This checks the Discord
+  source without sending webhooks, writing the Issue or making YAR web requests.
+  Confirm an actual WWM Codes post was parsed; an empty channel alone is not proof
+  of end-to-end function.
+- After verifying a real post, add variable `YAR_SOURCE_MODE=discord` to replace
+  the blocked site/API requests. `web` is the default; `hybrid` explicitly enables
+  both YAR transports. Bahamut remains independent.
+
+Only WWM Codes messages from its invite-verified bot ID are parsed. Relay batches
+are incremental, not a complete active/expired snapshot, so they cannot expire
+or reset existing entries. On the first connection, read at most the last 24
+hours, deduplicate against the entire existing Issue history, and never announce
+the initial baseline of a new installation. Later scans resume the saved message
+ID, with bounded pagination and retries; unknown formats and incomplete backlogs
+fail without advancing the cursor. The public source link remains YAR, not the
+private channel. No new messages is a healthy connection, not evidence that
+the upstream bot is delivering all codes. A missed/deleted source post cannot be
+recovered through Discord history; Bahamut remains the backup.
+
+The code parser has synthetic fixture tests; real post layout and actual Discord
+permissions must be verified before production activation. If reverting, set
+`YAR_SOURCE_MODE=web`; do not delete the existing state Issue.
 
 ## Bahamut Scope and Limitations
 
@@ -171,7 +213,7 @@ No new secrets are required.
 node --test
 ```
 
-No new npm dependencies or secrets are required. Tests use mocked network requests
+No new npm dependencies are required. Discord intake requires its own reader secret. Tests use mocked network requests
 and do not send real Discord messages.
 
 ## Security

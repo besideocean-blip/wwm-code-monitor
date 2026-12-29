@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      yar_discord_preview:
+        description: "Only with dry_run: test the private YAR Discord source without activating it"
+        required: false
+        type: boolean
+        default: false
       watchdog:
         description: "Internal self-heal trigger"
         required: false
@@ -46,6 +51,7 @@ concurrency:
 
 jobs:
   sync:
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 12
     environment: discord-production
@@ -73,5 +79,8 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
           MANUAL_CODES: ${{ github.event.inputs.manual_codes }}
           DRY_RUN: ${{ inputs.dry_run || false }}
+          YAR_SOURCE_MODE: ${{ (inputs.dry_run && inputs.yar_discord_preview && 'discord') || vars.YAR_SOURCE_MODE || 'web' }}
+          YAR_DISCORD_CHANNEL_ID: ${{ vars.YAR_DISCORD_CHANNEL_ID }}
+          YAR_DISCORD_READER_TOKEN: ${{ secrets.YAR_DISCORD_READER_TOKEN }}
           BAHAMUT_SCAN_ENABLED: ${{ vars.BAHAMUT_SCAN_ENABLED || 'true' }}
           BAHAMUT_MAX_PAGES: ${{ vars.BAHAMUT_MAX_PAGES || '8' }}

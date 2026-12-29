@@ -4,6 +4,7 @@ import {
   normalizeCode,
 } from "./monitor.js";
 import { fetchBahamutReplies } from "./bahamut.js";
+import { fetchYarDiscord } from "./yar-discord.js";
 import { reconcileAutomaticState, reconcileManualState } from "./combined-state.js";
 import { appendFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -274,18 +275,22 @@ function isSourceScanEnabled() {
 export async function scanSources(previousState, {
   fetchYar = () => fetchYarSnapshot(fetch, { previousUpdatedAt: previousState?.yar?.sourceUpdatedAt }),
   fetchBahamut = fetchBahamutReplies,
+  fetchDiscord = fetchYarDiscord,
+  yarMode = process.env.YAR_SOURCE_MODE || "web",
   bahamutEnabled = process.env.BAHAMUT_SCAN_ENABLED !== "false",
   maxPages = Number(process.env.BAHAMUT_MAX_PAGES || 8),
   allowAllFailed = false,
 } = {}) {
+  if (!["web", "discord", "hybrid"].includes(yarMode)) throw new Error("Invalid YAR_SOURCE_MODE");
   const sources = [
-    { name: "YAR", key: "yarEntries", run: () => fetchYar() },
+    ...(yarMode !== "discord" ? [{ name: "YAR", key: "yarEntries", run: () => fetchYar() }] : []),
+    ...(yarMode !== "web" ? [{ name: "YAR Discord", key: "yarDiscord", run: () => fetchDiscord(previousState?.yarDiscord) }] : []),
     ...(bahamutEnabled ? [{
       name: "Bahamut", key: "bahamut",
       run: () => fetchBahamut(previousState?.bahamut, { maxPages }),
     }] : []),
   ];
-  const output = { yarEntries: null, yarMetadata: null, bahamut: null, failures: [], warnings: [], attempted: sources.map((source) => source.name) };
+  const output = { yarEntries: null, yarMetadata: null, yarDiscord: null, bahamut: null, failures: [], warnings: [], attempted: sources.map((source) => source.name) };
   const results = await Promise.allSettled(sources.map((source) => source.run()));
   for (const [index, result] of results.entries()) {
     const source = sources[index];
@@ -310,7 +315,7 @@ export async function scanSources(previousState, {
     // Visible annotation even if the other endpoint/source recovered successfully.
     console.warn(`::warning::${warning.replace(/[\r\n]/g, " ")}`);
   }
-  if (!allowAllFailed && !output.yarEntries && !output.bahamut) {
+  if (!allowAllFailed && !output.yarEntries && !output.yarDiscord && !output.bahamut) {
     throw new Error(`All configured sources failed; state unchanged. ${output.failures.join(" | ")}`);
   }
   return output;
@@ -349,11 +354,15 @@ async function writeScanSummary(snapshot, result, dryRun, healthStatus) {
     `## 兌換碼掃描${dryRun ? "（預覽，不發送、不寫入）" : ""}`,
     "",
     `- 掃描狀態：${healthStatus}`,
-    `- YAR：${snapshot.yarEntries ? `讀取成功，${snapshot.yarEntries.filter((item) => item.status === "active").length} 組可用碼` : "讀取失敗，保留原紀錄"}`,
+    `- YAR：${snapshot.yarEntries ? `讀取成功，${snapshot.yarEntries.filter((item) => item.status === "active").length} 組可用碼` : snapshot.attempted.includes("YAR") ? "讀取失敗，保留原紀錄" : "網頁／API 已停用，保留原紀錄"}`,
     ...(snapshot.yarMetadata ? [
       `- YAR 來源：${snapshot.yarMetadata.endpoint} — ${snapshot.yarMetadata.url}`,
       `- YAR 資料更新時間（UTC）：${snapshot.yarMetadata.sourceUpdatedAt}`,
       `- YAR 已失效碼：${snapshot.yarMetadata.expiredCount} 組`,
+    ] : []),
+    `- YAR Discord：${snapshot.yarDiscord ? `讀取成功，${snapshot.yarDiscord.pagesRead} 頁，${snapshot.yarDiscord.batches.length} 則來源訊息（空頻道不代表已驗證實際推播）` : snapshot.attempted.includes("YAR Discord") ? "讀取失敗，保留游標" : "未啟用"}`,
+    ...(snapshot.yarDiscord && dryRun ? [
+      `- YAR Discord 辨識結果（僅兌換碼）：${snapshot.yarDiscord.batches.flatMap(batch => batch.entries.map(entry => entry.code)).join(", ") || "無新訊息或可用碼"}`,
     ] : []),
     `- 巴哈：${snapshot.bahamut ? `讀取成功，${snapshot.bahamut.pagesRead} 頁，最新第 ${snapshot.bahamut.lastFloor} 樓` : "未讀取成功或已停用，保留原進度"}`,
     `- 本次${dryRun ? "預計" : "待"}通知：${count} 組`,
@@ -403,7 +412,7 @@ export async function main() {
 
   const stored = await loadStateIssue(repository, githubToken);
   const snapshot = await scanSources(stored.state, { allowAllFailed: true });
-  const allFailed = !snapshot.yarEntries && !snapshot.bahamut;
+  const allFailed = !snapshot.yarEntries && !snapshot.yarDiscord && !snapshot.bahamut;
   // Never initialize or advance cursors on a total outage. Keep every
   // pre-existing code, source timestamp and deduplication record intact.
   const result = allFailed
@@ -419,7 +428,8 @@ export async function main() {
   if (recovered.length) console.log(`Source recovered: ${recovered.join(", ")}.`);
 
   if (dryRun) {
-    if (!snapshot.yarEntries) throw new Error("YAR unavailable or stale; preview incomplete.");
+    if (snapshot.attempted.includes("YAR Discord") && !snapshot.yarDiscord) throw new Error("YAR Discord unavailable; preview incomplete.");
+    if (!snapshot.yarDiscord && !snapshot.yarEntries) throw new Error("YAR unavailable or stale; preview incomplete.");
     return;
   }
 

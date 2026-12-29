@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildCodeMessages, scanSources, main, updateSourceHealth, encodeState } from "../src/sync.js";
 import { YAR_URL, YAR_PUBLIC_URL } from "../src/monitor.js";
+import { YAR_BOT_ID } from "../src/yar-discord.js";
 import { parseBahamutPage } from "../src/bahamut.js";
 import { reconcileAutomaticState } from "../src/combined-state.js";
 
@@ -83,6 +84,7 @@ function installEnvironment(t, overrides) {
     DISCORD_WEBHOOK_URLS: "",
     MANUAL_CODES: "", DRY_RUN: "false", SOURCE_SCAN_ENABLED: "true",
     BAHAMUT_SCAN_ENABLED: "true", BAHAMUT_MAX_PAGES: "8", GITHUB_STEP_SUMMARY: "",
+    YAR_SOURCE_MODE: "web", YAR_DISCORD_CHANNEL_ID: "", YAR_DISCORD_READER_TOKEN: "",
     ...overrides,
   };
   const old = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
@@ -372,4 +374,52 @@ test("near-limit Issue state is compacted losslessly without deleting seen or ex
   const body = encodeState(state);
   assert.ok(Buffer.byteLength(body) < 60_000);
   assert.deepEqual(JSON.parse(body.match(/```json\s*([\s\S]*?)\s*```/)[1]), state);
+});
+
+test("Discord intake preview is read-only; production sends before committing its cursor", async (t) => {
+  const channel = "1458839484668838073";
+  const id = ((BigInt(Date.now()-1000) - 1420070400000n) << 22n).toString();
+  installEnvironment(t, { YAR_SOURCE_MODE:"discord", YAR_DISCORD_CHANNEL_ID:channel,
+    YAR_DISCORD_READER_TOKEN:"test_only_reader_token", BAHAMUT_SCAN_ENABLED:"false", DRY_RUN:"true" });
+  let saved = structuredClone(previous);
+  const writes = [];
+  let failWebhook = false;
+  t.mock.method(globalThis,"fetch",async (url,options={}) => {
+    const parsed=new URL(url);
+    if(parsed.hostname==="api.github.com" && !options.method) {
+      return Response.json([{...issue,body:'<!-- wwm-code-state:start -->\n```json\n'+JSON.stringify(saved)+'\n```\n<!-- wwm-code-state:end -->'}]);
+    }
+    if(parsed.hostname==="discord.com" && parsed.pathname === "/api/v10/channels/"+channel) return Response.json({id:channel,type:0,guild_id:"1"});
+    if(parsed.hostname==="discord.com" && parsed.pathname.endsWith("/messages")) {
+      return Response.json([{id,channel_id:channel,author:{id:YAR_BOT_ID,bot:true},content:"`NEW2026`\n`KNOWN2026`",embeds:[]}]);
+    }
+    if(parsed.hostname==="discord.com" && options.method==="POST"){
+      writes.push("webhook");
+      assert.match(JSON.parse(options.body).content,/NEW2026/);
+      assert.doesNotMatch(JSON.parse(options.body).content,/KNOWN2026/);
+      assert.ok(JSON.parse(options.body).content.endsWith("[YAR 兌換碼清單]("+YAR_PUBLIC_URL+")"));
+      return new Response(null,{status:failWebhook?503:204});
+    }
+    if(parsed.hostname==="api.github.com" && options.method==="PATCH"){
+      writes.push("state");
+      saved=JSON.parse(JSON.parse(options.body).body.match(/```json\s*([\s\S]*?)\s*```/)[1]);
+      return Response.json({number:1});
+    }
+    assert.fail("unexpected network request: "+url);
+  });
+  await main();
+  assert.deepEqual(writes,[]);
+  process.env.DRY_RUN="false";
+  failWebhook=true;
+  await assert.rejects(main(),/All Discord webhooks failed/);
+  assert.equal(saved.yarDiscord,undefined);
+  assert.deepEqual(writes,["webhook"]);
+  writes.length=0;
+  failWebhook=false;
+  await main();
+  assert.equal(saved.yarDiscord.lastMessageId,id);
+  assert.deepEqual(writes,["webhook","state"]);
+  writes.length=0;
+  await main();
+  assert.deepEqual(writes,["state"]);
 });
