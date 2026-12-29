@@ -45,7 +45,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned image segmentation dependency
-        run: python -m pip install --disable-pip-version-check --only-binary=:all: Pillow==13.0.0
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: Pillow==13.0.0
       - name: Test shopping monitor recovery
         run: python -m unittest discover -s test -p test_cn_shopping.py
       - name: Restore announcement OCR checkpoint
