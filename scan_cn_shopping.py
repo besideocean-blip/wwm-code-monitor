@@ -34,6 +34,8 @@ KEYWORDS=re.compile(r'外[观觀]|套[装裝]|[时時][装裝]|武器|[发髮]�
 VOID={'br','img','input','meta','link','hr','source','area','base','embed','param','track','wbr'}
 
 class MonitorError(Exception): pass
+class MonitorFault(Exception): pass
+class SourceUnavailable(MonitorError): pass
 
 class HttpError(MonitorError):
     def __init__(self,status,service='來源／同步服務',detail='',api_code=None):
@@ -255,7 +257,7 @@ def request(url,method='GET',body=None,headers=None,max_bytes=8*1024*1024):
             service=response_error(url,b'')[0]
             reason=type(error).__name__
             if n+1<attempts:
-                print(f'::warning::{service}讀取中斷（{reason}），第 {n+1}/{attempts} 次；自動重試。',file=sys.stderr)
+                print(f'[重試] {service}讀取中斷（{reason}），第 {n+1}/{attempts} 次；自動重試。',file=sys.stderr)
                 time.sleep(2**n);continue
             if method!='GET':raise MonitorError(f'{service}傳送結果未確認（{reason}）；未自動重送寫入請求。') from None
             raise MonitorError(f'{service}讀取失敗（{reason}）；已完成 {attempts} 次嘗試。') from None
@@ -276,11 +278,17 @@ OCR_IMAGE_BUDGET=180
 OCR_ARTICLE_BUDGET=240
 
 def cache_text(path,text):
-    path.parent.mkdir(parents=True,exist_ok=True)
-    # Unique temporary filename avoids concurrent image cache races.
-    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=path.parent,delete=False) as f:
-        f.write(text);tmp=Path(f.name)
-    tmp.replace(path)
+    tmp=None
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        # Unique temporary filename avoids concurrent cache races.
+        with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=path.parent,delete=False) as f:
+            tmp=Path(f.name);f.write(text);f.flush();os.fsync(f.fileno())
+        tmp.replace(path)
+    except OSError:
+        raise MonitorFault('無法保存本機補查／OCR／健康紀錄；不應視為來源暫時異常。') from None
+    finally:
+        if tmp is not None and tmp.exists():tmp.unlink(missing_ok=True)
 
 def ocr_one(path,language):
     result=subprocess.run(['tesseract',str(path),'stdout','-l',language+'+eng','--psm','11'],capture_output=True,timeout=45,check=True,env={**os.environ,'OMP_THREAD_LIMIT':'1'})
@@ -294,10 +302,11 @@ def image_ocr_segments(raw,language,cache,deadline=None):
     key=hashlib.sha256(raw+(language+OCR_VERSION).encode()).hexdigest()
     full=cache/(key+'.txt')
     if full.exists():return full.read_text(encoding='utf-8')[:100000]
-    started=time.monotonic()
     try:decoded=Image.open(BytesIO(raw))
     except Image.DecompressionBombError:raise MonitorError('圖片解碼尺寸超出安全上限。') from None
     with OCR_SLOTS,decoded as image,tempfile.TemporaryDirectory(prefix='wwm-ocr-') as directory:
+        # Queue waiting must not consume an image's own processing budget.
+        started=time.monotonic()
         w,h=image.size
         if not (0<w<=OCR_MAX_DIMENSION and 0<h<=OCR_MAX_DIMENSION and w*h<=OCR_MAX_PIXELS):
             raise MonitorError('圖片像素或尺寸超出安全上限。')
@@ -336,7 +345,7 @@ def image_article_text(images,language='chi_tra',*,strict=False):
     """No external AI. Return only complete OCR; checkpoint partial images."""
     if not images:return ''
     if not shutil.which('tesseract'):
-        if strict:raise MonitorError('圖片辨識工具不可用。')
+        if strict:raise MonitorFault('圖片辨識工具不可用，請修復執行環境。')
         return ''
     urls=list(dict.fromkeys(images))
     if len(urls)>OCR_MAX_IMAGES:
@@ -353,9 +362,11 @@ def image_article_text(images,language='chi_tra',*,strict=False):
             cache=Path(os.environ.get('OCR_CACHE_DIR','/tmp/wwm-announcement-ocr'))
             cache.mkdir(parents=True,exist_ok=True)
             texts.append(image_ocr_segments(raw,language,cache,deadline))
-        except (MonitorError,OSError,ValueError,ImportError,subprocess.SubprocessError,UnicodeError) as error:
+        except ImportError:
+            raise MonitorFault('圖片辨識依賴未安裝，請修復執行環境。') from None
+        except (MonitorError,OSError,ValueError,subprocess.SubprocessError,UnicodeError) as error:
             reason='辨識逾時' if isinstance(error,subprocess.TimeoutExpired) else str(error) if isinstance(error,MonitorError) else '圖片下載或辨識失敗（'+type(error).__name__+'）'
-            print('::warning::'+reason+'，保留來源等待下次補查。',file=sys.stderr)
+            print('[待補查] '+reason+'，保留來源等待下次補查。',file=sys.stderr)
             if strict:raise MonitorError(reason+'；未使用不完整的圖文資料。') from None
     return '\n'.join(texts)[:100000]
 
@@ -392,17 +403,65 @@ def read_recovery_state(path):
 
 def write_recovery_state(path,pending,retry_full):
     """Atomically checkpoint candidates before any website writes."""
-    path.parent.mkdir(parents=True,exist_ok=True)
-    temp=path.with_suffix('.tmp')
-    temp.write_text(json.dumps({'version':2,'pending':pending,'retryFull':retry_full},ensure_ascii=False),encoding='utf-8')
-    temp.replace(path)
+    cache_text(path,json.dumps({'version':2,'pending':pending,'retryFull':retry_full},ensure_ascii=False))
+
+HEALTH_REMINDER_SECONDS=6*60*60
+
+def health_path(mode):
+    # Preview and production must not acknowledge each other's alerts.
+    root=Path(os.environ.get('SHOPPING_HEALTH_DIR',str(state_path().parent/'health')))
+    return root/(mode+'.json')
+
+def record_health(path,group,kind,message='',now=None):
+    """One alert per incident/transition, then no more than once per six hours.
+
+    The checkpoint contains only stable categories and timestamps. In particular,
+    no tokens, article text, delivery claims, or Discord data enter this cache.
+    """
+    now=int(time.time() if now is None else now)
+    health={}
+    if path.exists():
+        try:
+            saved=json.loads(path.read_text(encoding='utf-8'))
+            if saved.get('version')!=1 or not isinstance(saved.get('groups'),dict):raise ValueError()
+            for name,entry in saved['groups'].items():
+                if name not in {'source','history'} or not isinstance(entry,dict) or not isinstance(entry.get('kind'),str) or any(type(entry.get(k)) is not int or not 0<=entry[k]<=now for k in ('first','lastAlert')) or entry['first']>entry['lastAlert']:
+                    raise ValueError()
+                health[name]=entry
+        except (OSError,ValueError,TypeError,AttributeError):
+            print('[健康紀錄] 無法還原告警紀錄，本次重新建立。',file=sys.stderr)
+    old=health.get(group)
+    due=False
+    if kind:
+        same=old is not None and old['kind']==kind
+        due=not same or now-old['lastAlert']>=HEALTH_REMINDER_SECONDS
+        health[group]={'kind':kind,'first':old['first'] if same else now,'lastAlert':now if due else old['lastAlert']}
+    else:
+        health.pop(group,None)
+    # Persist before emitting an annotation or returning a failing exit status.
+    cache_text(path,json.dumps({'version':1,'groups':health},ensure_ascii=False))
+    if kind:
+        if due:
+            level='error' if kind=='outage' else 'warning'
+            print(f'::{level}::{message}（首次／每 6 小時提醒）',file=sys.stderr)
+        else:
+            print('[持續異常，已限頻] '+message,file=sys.stderr)
+    elif old:
+        print('::notice::'+('公告來源' if group=='source' else '陸服歷史回查')+'已恢復。',file=sys.stderr)
+    return due
+
+def summarize(status,message,coverage):
+    summary=os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary,'a',encoding='utf-8') as f:
+            f.write('## 兩服商品前瞻\n\n'+status+'\n\n'+message+'\n\n'+coverage+'\n\n')
 
 def collect(pages=None,now=None,pending=None):
     today=(now or datetime.now(timezone(timedelta(hours=8)))).date()
     cutoff=(today-timedelta(days=89)).isoformat();today_iso=today.isoformat()
     items={item['url']:item for item in (pending or []) if cutoff<=item['publishedAt']<=today_iso}
     if pending and len(items)<len(pending):
-        print('::warning::部分待補查來源已超出既有 90 天收集範圍。',file=sys.stderr)
+        print('[待補查] 部分待補查來源已超出既有 90 天收集範圍。',file=sys.stderr)
     list_failures=successful_pages=0
     for base in [SOURCE,'https://www.wherewindsmeetgame.com/hmt/news/']:
         url=base;expected_total=None;visited=set();older_pages=0;seen_source={}
@@ -422,7 +481,7 @@ def collect(pages=None,now=None,pending=None):
                     raise MonitorError('官網分頁重複回傳前頁內容。')
             except (MonitorError,OSError,UnicodeError) as error:
                 list_failures+=1
-                print(f'::warning::公告列表暫時無法讀取：{base} 第 {page} 頁（{type(error).__name__}）；下一次完整補查。',file=sys.stderr)
+                print(f'[待補查] 公告列表暫時無法讀取：{base} 第 {page} 頁（{type(error).__name__}）；下一次完整補查。',file=sys.stderr)
                 break
             visited.add(url);successful_pages+=1
             for item in parser.items:
@@ -435,7 +494,7 @@ def collect(pages=None,now=None,pending=None):
         else:
             if pages is None:
                 list_failures+=1
-                print('::warning::公告超過安全翻頁上限，保留完整補查標記。',file=sys.stderr)
+                print('[待補查] 公告超過安全翻頁上限，保留完整補查標記。',file=sys.stderr)
     def detail(item):
         try:
             parser=DetailParser();parser.feed(request(item['url']).decode('utf-8'));parser.close()
@@ -458,13 +517,13 @@ def collect(pages=None,now=None,pending=None):
                     # The URL and genuine image remain useful for manual pairing.
                     # Keep this evidence for retry rather than dropping the reference.
                     failed_ocr=True
-                    print('::warning::陸服版本長圖辨識待補查：'+item['url'],file=sys.stderr)
+                    print('[待補查] 陸服版本長圖辨識待補查：'+item['url'],file=sys.stderr)
             elif not reference and not text and parser.images:
                 text=image_article_text(parser.images,'chi_sim' if 'www.yysls.cn/' in item['url'] else 'chi_tra',strict=True)
                 if text:method='image-ocr'
             unavailable=not text or failed_ocr
             if unavailable:
-                print('::warning::公告無標準內文，保留商品摘要供手動整理：'+item['url'],file=sys.stderr)
+                print('[人工核對] 公告無標準內文，保留商品摘要供手動整理：'+item['url'],file=sys.stderr)
                 text=item['summary']
             if not reference and not shopping_article(item['title']+'\n'+text):return None,False
             article={**item,'text':text,'contentUnavailable':unavailable,'contentMethod':method,'publishedAt':parser.date or item['publishedAt'],'media':parser.media[:80]}
@@ -472,7 +531,7 @@ def collect(pages=None,now=None,pending=None):
             if parser.images:article['image']=parser.images[0]
             return article,failed_ocr
         except (MonitorError,OSError,UnicodeError) as error:
-            print(f'::warning::公告原文待補查：{item["url"]}（{type(error).__name__}）；未提交不完整公告。',file=sys.stderr)
+            print(f'[待補查] 公告原文待補查：{item["url"]}（{type(error).__name__}）；未提交不完整公告。',file=sys.stderr)
             return None,True
     candidates=list(items.values())
     with ThreadPoolExecutor(max_workers=6) as pool:results=list(pool.map(detail,candidates))
@@ -918,16 +977,17 @@ def run_mainland_history():
         job=json_request(endpoint,headers={'Authorization':'Bearer '+oidc_token()})
         page=job.get('page',0);targets=job.get('targets',[])
         if not page or not targets:break
-        articles,last,incomplete=mainland_history_page(page)
+        try:articles,last,incomplete=mainland_history_page(page)
+        except (MonitorError,OSError,ValueError) as error:
+            raise SourceUnavailable('陸服歷史公告來源暫時無法核對；保留頁面進度。') from None
         result=json_request(endpoint,method='POST',
             body={'page':page,'targets':targets,'last':last,'incomplete':incomplete,'articles':articles},
             headers={'Authorization':'Bearer '+oidc_token()})
         saved+=result.get('saved',0);reviewed+=result.get('review',0)
         print(f'陸服歷史回查：第 {page} 頁，完成補錄 {saved} 件，待核對 {reviewed} 件。',file=sys.stderr)
         if incomplete:
-            print('::warning::歷史公告仍有待補查項目，保留頁面進度，下次繼續。',file=sys.stderr)
-            break
-    return saved,reviewed
+            return saved,reviewed,True
+    return saved,reviewed,False
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--mode',choices=['scan','preview'],default='scan');parser.add_argument('--scope',choices=['latest','full'],default='full');args=parser.parse_args()
@@ -943,37 +1003,57 @@ def main():
         articles=result.articles
         partial=bool(result.list_failures or result.detail_failures)
         coverage=f'公告列表失敗 {result.list_failures} 處；原文待補查 {result.detail_failures} 篇。'
+        outage=partial and not result.successful_details and bool(result.candidates or not result.successful_pages)
+        kind='outage' if outage else ('partial-list-detail' if result.list_failures and result.detail_failures else 'partial-list' if result.list_failures else 'partial-detail') if partial else None
+        # Production checkpoint remains distinct; preview never writes article state.
+        if args.mode=='scan':
+            # Until every ingest batch is acknowledged, keep all candidates for replay.
+            write_recovery_state(path,result.candidates,result.retry_full)
+        health=health_path(args.mode)
+        label='來源暫時全部無法核對' if outage else '本次部分完成' if partial else '掃描完成'
+        due=record_health(health,'source',kind,label+'；'+coverage)
+        if outage:
+            message='沒有足夠已核實的公告；未同步、未推播。'
+            if args.mode=='preview':message+='（唯讀預覽）'
+            else:message+='已保留補查紀錄。'
+            reminder='本次發出異常提醒。' if due else '相同故障提醒已限頻，來源仍異常；並非恢復正常。'
+            summarize('⚠️ 來源暫時中斷',message,coverage+reminder)
+            # First/6h reminder is red; intervening runs remain visibly degraded
+            # in the summary without generating another GitHub failure email.
+            return 1 if due else 0
         if args.mode=='preview':
-            print(json.dumps({'count':len(articles),'partial':partial,'pendingCount':result.detail_failures,'listFailures':result.list_failures,'articles':[{'title':a['title'],'url':a['url'],'publishedAt':a['publishedAt']} for a in articles]},ensure_ascii=False,indent=2));return 1 if partial else 0
-        # Until every ingest batch is acknowledged, keep all candidates for replay.
+            print(json.dumps({'count':len(articles),'partial':partial,'pendingCount':result.detail_failures,'listFailures':result.list_failures,'articles':[{'title':a['title'],'url':a['url'],'publishedAt':a['publishedAt']} for a in articles]},ensure_ascii=False,indent=2))
+            summarize('⚠️ 預覽部分完成，待補查' if partial else '✅ 預覽完成',
+                      f'讀取 {len(articles)} 篇公告；未同步網站、未推播、未修改正式去重或補查紀錄。',coverage)
+            return 0
         # Replaying official sources uses the existing source-level deduplication.
-        write_recovery_state(path,result.candidates,result.retry_full)
-        if partial and not result.successful_details and (result.candidates or not result.successful_pages):
-            raise MonitorError('公告來源全部暫時無法核對；已保留補查紀錄。'+coverage)
         token=oidc_token();data={'added':0,'draftsCreated':0,'autoPublished':0}
         for start in range(0,max(1,len(articles)),5):
             batch=json_request(SITE+'/api/products/ingest',method='POST',body={'articles':articles[start:start+5],'runId':os.environ.get('GITHUB_RUN_ID',''),'historicalBackfill':full},headers={'Authorization':'Bearer '+token})
             for key in data:data[key]+=batch.get(key,0)
         write_recovery_state(path,result.pending,result.retry_full)
-        if partial:print('::warning::本次部分完成；'+coverage+' 已保留補查紀錄，下一次執行自動續查。',file=sys.stderr)
+        if partial:print('本次部分完成；'+coverage+' 已保留補查紀錄，下一次執行自動續查。',file=sys.stderr)
+        maintenance(token)
+        sent=deliver(token)
+        history_pending=False
         try:
-            maintenance(token)
-            sent=deliver(token)
-        finally:
-            try:
-                history_saved,history_review=run_mainland_history()
-                print(f'陸服歷史回查已執行；本批補錄 {history_saved} 件、交站主核對 {history_review} 件。')
-            except (MonitorError,OSError,ValueError) as error:
-                print('::warning::陸服歷史回查暫停，稍後接著查：'+str(error),file=sys.stderr)
+            history_saved,history_review,history_pending=run_mainland_history()
+            print(f'陸服歷史回查已執行；本批補錄 {history_saved} 件、交站主核對 {history_review} 件。')
+        except SourceUnavailable:
+            history_pending=True
+        record_health(health,'history','pending' if history_pending else None,'陸服歷史公告仍有待補查項目，保留頁面進度，下次繼續。')
         message=f'已檢查 {len(articles)} 篇購物相關公告；新增公告 {data["added"]} 篇；自動新增商品 {data.get("draftsCreated",0)} 件；自動發布 {data.get("autoPublished",0)} 件；Discord 同步 {sent} 則。'
         print(message)
-        summary=os.environ.get('GITHUB_STEP_SUMMARY')
-        if summary:
-            status='⚠️ 部分完成，待補查' if partial else '✅ 掃描完成'
-            with open(summary,'a',encoding='utf-8') as f:f.write('## 兩服商品前瞻\n\n'+status+'\n\n'+message+'\n\n'+coverage+'\n\n公告及候選依網站驗證、站主審核規則整理；僅既有合格通知佇列會推播。歷史補查不新建推播。\n')
+        summarize('⚠️ 部分完成，待補查' if partial or history_pending else '✅ 掃描完成',message,
+                  coverage+(' 陸服歷史回查尚有待補查項目。' if history_pending else '')+'\n\n公告及候選依網站驗證、站主審核規則整理；僅既有合格通知佇列會推播。歷史補查不新建推播。')
         return 0
-    except MonitorError as e:
-        print('ERROR: '+str(e),file=sys.stderr);return 1
+    except (MonitorError,MonitorFault) as e:
+        print('ERROR: '+str(e),file=sys.stderr)
+        summarize('❌ 程式／同步／交付故障',str(e),'需檢查工作流程紀錄；未將故障標記成來源正常。')
+        return 1
     except Exception as e:
-        print('ERROR: 未預期錯誤（'+type(e).__name__+'）；未輸出權杖或 Webhook。',file=sys.stderr);return 1
+        message='未預期錯誤（'+type(e).__name__+'）；未輸出權杖或 Webhook。'
+        print('ERROR: '+message,file=sys.stderr)
+        summarize('❌ 程式／同步／交付故障',message,'需檢查工作流程紀錄。')
+        return 1
 if __name__=='__main__':sys.exit(main())
