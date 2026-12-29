@@ -1,5 +1,5 @@
 import {
-  YAR_URL,
+  YAR_PUBLIC_URL,
   fetchYarSnapshot,
   normalizeCode,
 } from "./monitor.js";
@@ -14,7 +14,8 @@ const STATE_END = "<!-- wwm-code-state:end -->";
 const MAX_STATE_BYTES = 60_000;
 const MAX_MESSAGE_CONTENT = 2000;
 const SUPPRESS_EMBEDS = 1 << 2;
-const ANNOUNCEMENT_SOURCE_URL = YAR_URL;
+const ANNOUNCEMENT_SOURCE_URL = YAR_PUBLIC_URL;
+const SOURCE_ALERT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 function requireEnvironment(name) {
   const value = process.env[name]?.trim();
@@ -106,8 +107,10 @@ async function githubRequest(repository, token, path, options = {}) {
   return response.json();
 }
 
-function encodeState(state) {
-  const json = JSON.stringify(state, null, 2);
+export function encodeState(state) {
+  // Preserve history without pruning when JSON indentation approaches the Issue limit.
+  const pretty = JSON.stringify(state, null, 2);
+  const json = Buffer.byteLength(pretty, "utf8") > 50_000 ? JSON.stringify(state) : pretty;
   const body = `${STATE_START}\n\`\`\`json\n${json}\n\`\`\`\n${STATE_END}`;
   if (Buffer.byteLength(body, "utf8") > MAX_STATE_BYTES) {
     throw new Error("State data is too large for the GitHub Issue");
@@ -273,6 +276,7 @@ export async function scanSources(previousState, {
   fetchBahamut = fetchBahamutReplies,
   bahamutEnabled = process.env.BAHAMUT_SCAN_ENABLED !== "false",
   maxPages = Number(process.env.BAHAMUT_MAX_PAGES || 8),
+  allowAllFailed = false,
 } = {}) {
   const sources = [
     { name: "YAR", key: "yarEntries", run: () => fetchYar() },
@@ -281,7 +285,7 @@ export async function scanSources(previousState, {
       run: () => fetchBahamut(previousState?.bahamut, { maxPages }),
     }] : []),
   ];
-  const output = { yarEntries: null, yarMetadata: null, bahamut: null, failures: [], warnings: [] };
+  const output = { yarEntries: null, yarMetadata: null, bahamut: null, failures: [], warnings: [], attempted: sources.map((source) => source.name) };
   const results = await Promise.allSettled(sources.map((source) => source.run()));
   for (const [index, result] of results.entries()) {
     const source = sources[index];
@@ -306,18 +310,45 @@ export async function scanSources(previousState, {
     // Visible annotation even if the other endpoint/source recovered successfully.
     console.warn(`::warning::${warning.replace(/[\r\n]/g, " ")}`);
   }
-  if (!output.yarEntries && !output.bahamut) {
+  if (!allowAllFailed && !output.yarEntries && !output.bahamut) {
     throw new Error(`All configured sources failed; state unchanged. ${output.failures.join(" | ")}`);
   }
   return output;
 }
 
-async function writeScanSummary(snapshot, result, dryRun) {
+// Persist only small health metadata in the same state Issue. A source's
+// changing HTTP errors belong to the same episode until a successful read.
+export function updateSourceHealth(previousHealth, snapshot, now) {
+  const health = { ...previousHealth };
+  const alerts = [];
+  const recovered = [];
+  const at = Date.parse(now);
+  for (const name of snapshot.attempted) {
+    const failure = snapshot.failures.find((message) => message.startsWith(`${name}:`));
+    const prior = health[name];
+    if (!failure) {
+      if (prior) recovered.push(name);
+      delete health[name];
+      continue;
+    }
+    const alertedAt = Date.parse(prior?.lastAlertAt);
+    const shouldAlert = !Number.isFinite(alertedAt) || at - alertedAt >= SOURCE_ALERT_INTERVAL_MS || at < alertedAt;
+    health[name] = {
+      firstFailureAt: prior?.firstFailureAt ?? now,
+      lastAlertAt: shouldAlert ? now : prior.lastAlertAt,
+    };
+    if (shouldAlert) alerts.push(name);
+  }
+  return { health, alerts, recovered };
+}
+
+async function writeScanSummary(snapshot, result, dryRun, healthStatus) {
   const count = result.announcements.reduce((total, item) => total + item.entries.length, 0);
   const newBaseline = `${dryRun ? "預計" : "本次"}建立，既有內容不公告`;
   const lines = [
     `## 兌換碼掃描${dryRun ? "（預覽，不發送、不寫入）" : ""}`,
     "",
+    `- 掃描狀態：${healthStatus}`,
     `- YAR：${snapshot.yarEntries ? `讀取成功，${snapshot.yarEntries.filter((item) => item.status === "active").length} 組可用碼` : "讀取失敗，保留原紀錄"}`,
     ...(snapshot.yarMetadata ? [
       `- YAR 來源：${snapshot.yarMetadata.endpoint} — ${snapshot.yarMetadata.url}`,
@@ -371,17 +402,28 @@ export async function main() {
   }
 
   const stored = await loadStateIssue(repository, githubToken);
-  const snapshot = await scanSources(stored.state);
-  const result = reconcileAutomaticState(stored.state, snapshot, now);
+  const snapshot = await scanSources(stored.state, { allowAllFailed: true });
+  const allFailed = !snapshot.yarEntries && !snapshot.bahamut;
+  // Never initialize or advance cursors on a total outage. Keep every
+  // pre-existing code, source timestamp and deduplication record intact.
+  const result = allFailed
+    ? { state: { ...(stored.state ?? { initialized: false, codes: [] }) }, announcements: [] }
+    : reconcileAutomaticState(stored.state, snapshot, now);
+  const { health, alerts, recovered } = updateSourceHealth(stored.state?.sourceHealth, snapshot, now);
+  result.state.sourceHealth = health;
+  const healthStatus = snapshot.failures.length
+    ? `${allFailed ? "全部來源失敗" : "部分來源異常"}；${alerts.length ? "首次／6 小時提醒：" + alerts.join(", ") : "持續異常，已通報，暫不重複通知"}`
+    : snapshot.warnings.length ? "備援來源正常（請留意端點警示）" : "正常";
   encodeState(result.state);
-  await writeScanSummary(snapshot, result, dryRun);
+  await writeScanSummary(snapshot, result, dryRun, healthStatus);
+  if (recovered.length) console.log(`Source recovered: ${recovered.join(", ")}.`);
 
   if (dryRun) {
     if (!snapshot.yarEntries) throw new Error("YAR unavailable or stale; preview incomplete.");
     return;
   }
 
-  if (!stored.state?.initialized) {
+  if (!allFailed && !stored.state?.initialized) {
     const title = "兌換碼監控已建立";
     const description = `已建立 ${result.state.codes.length} 組兌換碼基準資料。之後只會通知新出現的兌換碼。`;
     await postDiscordAll(webhookUrls, {
@@ -395,9 +437,12 @@ export async function main() {
   // Keep the previous cursor/seen history if Discord fails, so a later scan retries.
   await saveState(repository, githubToken, stored.issue, result.state);
   console.log("Source sync complete; state saved.");
-  // Preserve a successful Bahamut update, but never report a failed YAR scan
-  // as healthy just because the independent source worked.
-  if (!snapshot.yarEntries) throw new Error("YAR unavailable or stale; successful Bahamut progress saved, YAR state unchanged.");
+  // First occurrence and periodic reminders are failures for GitHub's
+  // notification mechanism. Repeats retain warning annotations and summary.
+  // State/Discord errors above are never suppressed by this cooldown.
+  if (alerts.length) {
+    throw new Error(`Source unavailable or stale: ${alerts.join(", ")}; successful progress saved; failed source state unchanged.`);
+  }
 
 }
 

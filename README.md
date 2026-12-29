@@ -87,7 +87,7 @@ See `discord-report-worker/README.md` for Worker setup.
 
 ## Schedule
 
-The workflow is scheduled every 10 minutes, at minutes 7, 17, 27, 37, 47 and 57, with the existing watchdog:
+The workflow is scheduled every 10 minutes, at minutes 7, 17, 27, 37, 47 and 57, with an independent watchdog:
 
 ```yaml
 cron: "7,17,27,37,47,57 * * * *"
@@ -95,6 +95,12 @@ cron: "7,17,27,37,47,57 * * * *"
 
 GitHub Actions interprets this schedule in UTC, which is eight hours behind Taiwan time.
 Scheduled runs can be delayed; this is not an exact delivery-time guarantee.
+`WWM redemption watchdog` is separately scheduled at minutes 3, 13, 23, 33, 43 and 53.
+It only dispatches a recovery scan if main has no active scan and no completed
+automatic attempt in the last 20 minutes. Its independent 20-minute heartbeat
+also survives delayed cron without holding the scanner's concurrency lock.
+Manual /report and automated scans keep the shared state lock; the watchdog
+has no Discord or issue-write permissions.
 
 ## Preview and Source Status
 
@@ -112,22 +118,33 @@ Optional repository Actions variables:
 
 ## YAR freshness and recovery
 
-The scanner checks the [public API](https://codes.yar.gg/api/codes) and the
-[current production Worker](https://codes-backend-prod.wwmcodes.workers.dev/v1/codes)
-in parallel. The old non-production Worker is no longer used because it can return
-obsolete lists with a successful HTTP status. The newest validated result wins;
-the public page's embedded JSON is a third fallback if neither API works or
-equal-timestamp API results disagree. No third-party scripts are executed.
+The publisher is migrating to [wwmcodes.com](https://wwmcodes.com/). Its
+frontend reads the [public JSON feed](https://codes-feed.yar.gg/codes.json)
+first; the monitor now uses this feed first as well. If it fails validation or
+cannot be read, the [new public API](https://wwmcodes.com/api/codes) and
+[legacy public API](https://codes.yar.gg/api/codes) are compared. The new and
+legacy websites' embedded JSON are further fallbacks; no third-party scripts
+are executed. The retired Worker endpoint is no longer requested.
+Transient HTTP/transport/incomplete-body failures get at most two retries with
+backoff and bounded Retry-After. Permanent denials, malformed snapshots and
+unsafe redirects immediately fall back rather than repeatedly retry.
 
 The source's own update timestamp (not the fetch time) is verified. Missing,
 future, regressed, maintenance and possibly stale (over seven days) snapshots are
 rejected. An unchanged timestamp within seven days is allowed, because no new
-codes may have been published. The last accepted source timestamp is saved with
-the existing Issue, only after notification succeeds. Older data never overwrites it.
-Logs and Actions summaries show the chosen endpoint, source timestamp, active/
-expired counts and any endpoint warnings. If all YAR paths fail, the independent
-Bahamut source can still notify and save its progress, but the job reports failure
-rather than falsely reporting a healthy scan. No new secrets are required.
+codes may have been published. The last accepted timestamp is saved with the
+existing Issue, only after successful notification. The legacy state identity
+is preserved so migrating URLs cannot reset the baseline. The destination link
+now points to the new site. Seen/expired history and the Bahamut cursor remain
+intact; near-limit Issue JSON is compacted losslessly rather than pruned.
+
+Every source failure is logged as a warning and in the Actions summary. The
+first failure per source and reminders at six-hour intervals fail the job to
+trigger GitHub notifications. Repeated outages retain a visible degraded
+summary but do not repeat failure emails; recovery resets the alert interval.
+If all sources fail, no cursor, timestamp or known code is advanced; only
+health metadata is saved. Discord and state write failures still fail normally.
+No new secrets are required.
 
 ## Bahamut Scope and Limitations
 

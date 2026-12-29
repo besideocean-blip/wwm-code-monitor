@@ -6,11 +6,11 @@ const PC_GAMER_URL =
   "https://www.pcgamer.com/games/action/where-winds-meet-codes/";
 const PC_GAMER_HOST = "www.pcgamer.com";
 const YAR_URL = "https://codes.yar.gg/";
-const YAR_API_URL = "https://codes.yar.gg/api/codes";
-const YAR_API_HOST = "codes.yar.gg";
-// The site's public JavaScript now points to the production Worker. The old
-// non-prod hostname still responds, but serves an obsolete November snapshot.
-const YAR_PRODUCTION_URL = "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes";
+// YAR_URL is the permanent state identity: changing it would reset the baseline.
+const YAR_PUBLIC_URL = "https://wwmcodes.com/";
+const YAR_FEED_URL = "https://codes-feed.yar.gg/codes.json";
+const YAR_API_URL = "https://wwmcodes.com/api/codes";
+const YAR_LEGACY_API_URL = "https://codes.yar.gg/api/codes";
 const YAR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const YAR_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
@@ -260,11 +260,33 @@ function validateUrl(value, expectedHost, label) {
   return url;
 }
 
+// Retry only transient transport errors and HTTP statuses, not permanent
+// access denials, unsafe redirects, malformed payloads or stale snapshots.
+const RETRYABLE_HTTP = new Set([408, 425, 429, 500, 502, 503, 504]);
+const RETRY_DELAY_MS = 750;
+function transportError(source, error) {
+  return Object.assign(new Error(`${source.name} transport failed (${error?.name ?? "Error"})`), { retryable: true });
+}
+
 async function fetchEntriesFromSource(source, fetchImpl = fetch) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetchSourceOnce(source, fetchImpl);
+    } catch (error) {
+      if (!error.retryable || attempt >= 2) throw error;
+      const delay = Math.max((source.retryDelayMs ?? RETRY_DELAY_MS) * 2 ** attempt, error.retryAfterMs ?? 0);
+      if (delay > 10_000) throw error; // Don't ignore a long Retry-After; use another source.
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+async function fetchSourceOnce(source, fetchImpl) {
   let url = validateUrl(source.url, source.host, source.name);
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
-    const response = await fetchImpl(url, {
+    let response;
+    try { response = await fetchImpl(url, {
       redirect: "manual",
       headers: {
         "accept-language": source.language,
@@ -272,18 +294,25 @@ async function fetchEntriesFromSource(source, fetchImpl = fetch) {
         ...source.headers,
       },
       signal: AbortSignal.timeout(15_000),
-    });
+    }); } catch (error) { throw transportError(source, error); }
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
       if (!location || redirects === MAX_REDIRECTS) {
         throw new Error(`${source.name} source redirected too many times`);
       }
-      url = validateUrl(new URL(location, url), source.host, source.name);
+      const next = new URL(location, url);
+      // Allow only the explicitly verified migration of the legacy public page.
+      const allowedHost = source.redirectHost === next.hostname ? source.redirectHost : source.host;
+      url = validateUrl(next, allowedHost, source.name);
       continue;
     }
     if (!response.ok) {
-      throw new Error(`${source.name} source returned HTTP ${response.status}`);
+      const header = response.headers.get("retry-after");
+      const retryAfterMs = header ? (/^\d+$/.test(header) ? Number(header) * 1000 : Math.max(0, Date.parse(header) - Date.now())) : 0;
+      throw Object.assign(new Error(`${source.name} source returned HTTP ${response.status}`), {
+        retryable: RETRYABLE_HTTP.has(response.status), retryAfterMs: Number.isFinite(retryAfterMs) ? retryAfterMs : 0,
+      });
     }
 
     const declaredSize = Number(response.headers.get("content-length") || 0);
@@ -291,7 +320,11 @@ async function fetchEntriesFromSource(source, fetchImpl = fetch) {
       throw new Error(`${source.name} source exceeded 2 MB`);
     }
 
-    const buffer = await response.arrayBuffer();
+    let buffer;
+    try { buffer = await response.arrayBuffer(); } catch (error) { throw transportError(source, error); }
+    if (declaredSize && !response.headers.get("content-encoding") && buffer.byteLength < declaredSize) {
+      throw transportError(source, new Error("Incomplete response"));
+    }
     if (buffer.byteLength > MAX_SOURCE_BYTES) {
       throw new Error(`${source.name} source exceeded 2 MB`);
     }
@@ -378,17 +411,25 @@ export async function fetchYarSnapshot(fetchImpl = fetch, options = {}) {
   const failures = [];
   const candidates = [
     { label: "public API", url: YAR_API_URL, parse: JSON.parse },
-    { label: "production Worker", url: YAR_PRODUCTION_URL, parse: JSON.parse },
+    { label: "legacy public API", url: YAR_LEGACY_API_URL, parse: JSON.parse },
   ];
-  const read = async ({ label, url, parse }) => {
+  const read = async ({ label, url, parse, redirectHost }) => {
     const result = await fetchEntriesFromSource({
-      name: `YAR ${label}`, url, host: new URL(url).hostname,
+      name: `YAR ${label}`, url, host: new URL(url).hostname, redirectHost, retryDelayMs: options.retryDelayMs,
       language: "en-US,en;q=0.9",
-      headers: { accept: label === "public page" ? "text/html" : "application/json", "cache-control": "no-cache" },
+      headers: { accept: parse === parseYarPublicPage ? "text/html" : "application/json", "cache-control": "no-cache" },
       parse: (body) => validateYarSnapshot(parse(body), options),
     }, fetchImpl);
     return { ...result, source: label, url };
   };
+  // The new site's own frontend reads this published JSON first. Do not
+  // repeatedly call obsolete or blocked API hosts when the feed is healthy.
+  try {
+    const feed = await read({ label: "public JSON feed", url: YAR_FEED_URL, parse: JSON.parse });
+    return { ...feed, warnings: [] };
+  } catch (error) {
+    failures.push(`public JSON feed: ${error.message}`);
+  }
   const results = await Promise.allSettled(candidates.map(read));
   const snapshots = [];
   for (const [index, result] of results.entries()) {
@@ -401,20 +442,26 @@ export async function fetchYarSnapshot(fetchImpl = fetch, options = {}) {
     fingerprint(selected) !== fingerprint(snapshots[1]);
   if (conflict) failures.push("YAR APIs disagree at the same update timestamp");
   if (!selected || conflict) {
-    try {
-      const page = await read({ label: "public page", url: YAR_URL, parse: parseYarPublicPage });
-      if (conflict) {
-        // A page older than the conflicting APIs cannot resolve their disagreement.
-        if (Date.parse(page.updatedAt) < Date.parse(selected.updatedAt) ||
-            (page.updatedAt === selected.updatedAt && !snapshots.some((item) => fingerprint(item) === fingerprint(page)))) {
+    const pages = [
+      { label: "public page", url: YAR_PUBLIC_URL, parse: parseYarPublicPage },
+      { label: "legacy public page", url: YAR_URL, parse: parseYarPublicPage, redirectHost: new URL(YAR_PUBLIC_URL).hostname },
+    ];
+    let found = false;
+    for (const candidate of pages) {
+      try {
+        const page = await read(candidate);
+        if (conflict && (Date.parse(page.updatedAt) < Date.parse(selected.updatedAt) ||
+            (page.updatedAt === selected.updatedAt && !snapshots.some((item) => fingerprint(item) === fingerprint(page))))) {
           throw new Error("public page does not resolve API disagreement");
         }
+        selected = page;
+        found = true;
+        break;
+      } catch (error) {
+        failures.push(`${candidate.label}: ${error.message}`);
       }
-      selected = page;
-    } catch (error) {
-      failures.push(`public page: ${error.message}`);
-      throw new Error(failures.join("; "));
     }
+    if (!found) throw new Error(failures.join("; "));
   }
   for (const item of snapshots) {
     if (Date.parse(item.updatedAt) < Date.parse(selected.updatedAt)) {
@@ -508,4 +555,4 @@ export function reconcileSourceState(previousState, currentEntries, now, sourceU
   };
 }
 
-export { ARLEN_URL, PC_GAMER_URL, SOURCE_URL, YAR_URL };
+export { ARLEN_URL, PC_GAMER_URL, SOURCE_URL, YAR_URL, YAR_PUBLIC_URL };

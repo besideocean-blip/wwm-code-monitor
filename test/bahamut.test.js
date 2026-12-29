@@ -187,11 +187,10 @@ test("YAR falls back to its other public endpoint when the first endpoint is una
   const urls = [];
   const entries = await fetchYarEntries(async (url) => {
     urls.push(String(url));
-    return urls.length === 1 ? new Response("blocked", { status: 503 })
-      : Response.json({ updatedAt: new Date().toISOString(), active: [{ code: "SK6HFW6T3T" }], expired: [] });
+    return String(url) === "https://wwmcodes.com/api/codes"
+      ? Response.json({ updatedAt: new Date().toISOString(), active: [{ code: "SK6HFW6T3T" }], expired: [] })
+      : new Response("blocked", { status: 403 });
   });
-  assert.equal(urls[0], "https://codes.yar.gg/api/codes");
-  assert.equal(urls.length, 2);
-  assert.equal(urls[1], "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes");
+  assert.deepEqual(urls, ["https://codes-feed.yar.gg/codes.json", "https://wwmcodes.com/api/codes", "https://codes.yar.gg/api/codes"]);
   assert.deepEqual(entries, [{ code: "SK6HFW6T3T", status: "active" }]);
 });

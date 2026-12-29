@@ -1,4 +1,4 @@
-import { YAR_URL, normalizeCode, reconcileSourceState } from "./monitor.js";
+import { YAR_URL, YAR_PUBLIC_URL, normalizeCode, reconcileSourceState } from "./monitor.js";
 
 function history(previous) {
   return new Set([
@@ -22,7 +22,7 @@ export function reconcileAutomaticState(previous, { yarEntries, yarMetadata, bah
     yarFirstRun = result.firstRun;
     if (yarMetadata) state.yar = { ...yarMetadata, lastCheckedAt: now };
     const entries = result.newActive.filter((entry) => !seen.has(normalizeCode(entry.code)));
-    if (entries.length) announcements.push({ source: "yar", entries, url: YAR_URL });
+    if (entries.length) announcements.push({ source: "yar", entries, url: YAR_PUBLIC_URL });
     for (const entry of yarEntries) {
       const code = normalizeCode(entry.code);
       seen.add(code);

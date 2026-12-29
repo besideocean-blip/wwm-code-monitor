@@ -10,7 +10,7 @@ import {
   parseYarPublicPage,
   reconcileSourceState,
   reconcileState,
-  YAR_URL,
+  YAR_URL, YAR_PUBLIC_URL, fetchSourceText,
 } from "../src/monitor.js";
 
 test("parses active and struck-through codes from the first post", () => {
@@ -273,8 +273,9 @@ const currentPayload = {
   updatedAt: latest, active: ["DQYCJCKJED", "JIANGNAN25", "ESWAQTKQXF"].map((code) => ({ code })),
   expired: [{ code: "OBSOLETE2026" }],
 };
-const primary = "https://codes.yar.gg/api/codes";
-const production = "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes";
+const feed = "https://codes-feed.yar.gg/codes.json";
+const primary = "https://wwmcodes.com/api/codes";
+const legacy = "https://codes.yar.gg/api/codes";
 const html = (payload) => `<script>
     let codeEntries = ${JSON.stringify(payload.active)};
     let archivedExpiredCodeEntries = ${JSON.stringify(payload.expired)};
@@ -294,57 +295,93 @@ test("the same source timestamp is valid while within the freshness limit, not c
   assert.equal(validateYarSnapshot(currentPayload, { now, previousUpdatedAt: latest }).updatedAt, latest);
 });
 
-test("current production Worker replaces the obsolete hostname and wins over stale primary", async () => {
+test("public JSON feed is the primary source and does not probe obsolete endpoints", async () => {
   const urls = [];
   const result = await fetchYarSnapshot(async (url) => {
     urls.push(String(url));
-    return Response.json(String(url) === primary ? stalePayload : currentPayload);
+    return Response.json(currentPayload);
   }, { now });
-  assert.deepEqual(urls, [primary, production]);
-  assert.equal(result.source, "production Worker");
+  assert.deepEqual(urls, [feed]);
+  assert.equal(result.source, "public JSON feed");
   assert.equal(result.updatedAt, latest);
   assert.equal(result.activeCount, 3);
   assert.deepEqual(result.entries.filter((item) => item.status === "active").map((item) => item.code),
     ["DQYCJCKJED", "JIANGNAN25", "ESWAQTKQXF"]);
+  assert.deepEqual(result.warnings, []);
+});
+
+test("stale feed falls back to newest validated API rather than resetting baseline", async () => {
+  const urls = [];
+  const result = await fetchYarSnapshot(async (url) => {
+    urls.push(String(url));
+    return Response.json(String(url) === feed ? stalePayload : String(url) === legacy
+      ? { ...currentPayload, updatedAt: "2026-12-15T00:00:00Z" } : currentPayload);
+  }, { now });
+  assert.deepEqual(urls, [feed, primary, legacy]);
+  assert.equal(result.source, "public API");
   assert.match(result.warnings[0], /stale/);
+  assert.match(result.warnings[1], /older data/);
 });
 
-test("newer valid snapshot wins even when both APIs respond successfully", async () => {
-  const result = await fetchYarSnapshot(async (url) => Response.json(String(url) === primary
-    ? { ...currentPayload, updatedAt: "2026-12-15T00:00:00Z", active: [{ code: "OBSOLETE2026" }] }
-    : currentPayload), { now });
-  assert.equal(result.source, "production Worker");
-  assert.match(result.warnings[0], /older data/);
-});
-
-test("checks the public page JSON when neither API is usable", async () => {
-  const result = await fetchYarSnapshot(async (url) => String(url) === YAR_URL
-    ? new Response(html(currentPayload)) : new Response("unavailable", { status: 503 }), { now });
+test("uses new public page when feed and APIs fail, then legacy page if needed", async () => {
+  const result = await fetchYarSnapshot(async (url) => String(url) === YAR_PUBLIC_URL
+    ? new Response(html(currentPayload)) : new Response("unavailable", { status: 403 }), { now });
   assert.equal(result.source, "public page");
   assert.equal(result.activeCount, 3);
-  assert.equal(result.warnings.length, 2);
+  assert.equal(result.warnings.length, 3);
+  const last = await fetchYarSnapshot(async (url) => String(url) === YAR_URL
+    ? new Response(html(currentPayload)) : new Response("unavailable", { status: 404 }), { now });
+  assert.equal(last.source, "legacy public page");
   assert.deepEqual(parseYarPublicPage(html(currentPayload)), { ...currentPayload, maintenance: undefined });
   assert.throws(() => parseYarPublicPage(html(currentPayload).replace("let codeEntries", "let renamedCodes")));
 });
 
 test("rejects JSON-shaped stale replies from every source", async () => {
-  await assert.rejects(fetchYarSnapshot(async (url) => String(url) === YAR_URL
+  await assert.rejects(fetchYarSnapshot(async (url) => [YAR_URL, YAR_PUBLIC_URL].includes(String(url))
     ? new Response(html(stalePayload)) : Response.json(stalePayload), { now }), /stale/);
 });
 
-test("same timestamp disagreement must be resolved by public page data", async () => {
+test("same timestamp disagreement in fallback APIs must be resolved by public page data", async () => {
   let pageRead = false;
-  const result = await fetchYarSnapshot(async (url) => {
-    if (String(url) === YAR_URL) {
+  const mock = (payload) => async (url) => {
+    if (String(url) === feed) return new Response("blocked", { status: 403 });
+    if ([YAR_URL, YAR_PUBLIC_URL].includes(String(url))) {
       pageRead = true;
-      return new Response(html(currentPayload));
+      return new Response(html(payload));
     }
     return Response.json(String(url) === primary ? currentPayload :
       { ...currentPayload, active: [{ code: "DIFFERENT2026" }] });
-  }, { now });
+  };
+  const result = await fetchYarSnapshot(mock(currentPayload), { now });
   assert.equal(pageRead, true);
   assert.equal(result.source, "public page");
-  await assert.rejects(fetchYarSnapshot(async (url) => String(url) === YAR_URL
-    ? new Response(html(stalePayload))
-    : Response.json(String(url) === primary ? currentPayload : { ...currentPayload, active: [{ code: "DIFFERENT2026" }] }), { now }), /disagree/);
+  await assert.rejects(fetchYarSnapshot(mock(stalePayload), { now }), /disagree/);
+});
+
+test("retries transport, incomplete body and transient HTTP but not permanent errors", async () => {
+  const source = { name: "test", url: feed, host: new URL(feed).hostname, retryDelayMs: 0 };
+  let calls = 0;
+  const text = await fetchSourceText(source, async () => {
+    calls++;
+    if (calls === 1) throw new TypeError("network");
+    if (calls === 2) return new Response("short", { headers: { "content-length": "30" } });
+    return new Response("complete");
+  });
+  assert.equal(text, "complete");
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(fetchSourceText(source, async () => {
+    calls++;
+    return new Response("blocked", { status: 403 });
+  }), /403/);
+  assert.equal(calls, 1);
+  calls = 0;
+  assert.equal(await fetchSourceText(source, async () => ++calls === 1
+    ? new Response("busy", { status: 503 }) : new Response("ok")), "ok");
+  assert.equal(calls, 2);
+  calls = 0;
+  await assert.rejects(fetchSourceText(source, async () => {
+    calls++; return new Response("slow down", { status: 429, headers: { "retry-after": "60" } });
+  }), /429/);
+  assert.equal(calls, 1);
 });

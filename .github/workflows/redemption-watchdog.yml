@@ -1,0 +1,57 @@
+name: WWM redemption watchdog
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/redemption-watchdog.yml"
+      - "src/watchdog.js"
+      - "test/watchdog.test.js"
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch:
+    inputs:
+      heartbeat:
+        description: "Internal independent scheduler heartbeat"
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+# Separate from wwm-code-monitor: a heartbeat never holds the scan's lock.
+concurrency:
+  group: wwm-redemption-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+      - name: Test watchdog
+        run: node --test test/watchdog.test.js
+      - name: Recover missing automatic scan
+        run: node src/watchdog.js
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+      # Preserve the previous independent fallback even if GitHub cron is delayed.
+      # Only this workflow waits; normal scans and /report can run concurrently.
+      - name: Arm independent heartbeat
+        if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.heartbeat) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          sleep 1200
+          node src/watchdog.js --heartbeat
