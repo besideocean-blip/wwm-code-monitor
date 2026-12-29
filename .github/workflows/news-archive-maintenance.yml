@@ -1,0 +1,31 @@
+# Independent website archive maintenance; no existing monitor is modified.
+# No push event, no production Discord environment, no webhook, no repo writes.
+name: Tea news archive maintenance
+on:
+  schedule:
+    - cron: '19,49 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tea-news-archive-maintenance
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refresh website source archives independently
+        shell: bash
+        run: |
+          # The website implements bounded jobs, leases, persistent failure state
+          # and retry backoff. No notification delivery path exists here.
+          for round in 1 2; do
+            for source in official mainland youtube bahamut; do
+              if curl --fail --silent --show-error --connect-timeout 5 --max-time 25                 "https://ruanni-yanwu-teahouse.besideocean.chatgpt.site/api/news-archive?source=$source"                 -o "/tmp/tea-news-$source.json"; then
+                python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); print(j.get("source"),len(j.get("items",[])),[(x.get("key"),x.get("failures")) for x in j.get("health",[]) if x.get("failures")])' "/tmp/tea-news-$source.json" || true
+              else
+                echo "::warning::Archive transport unavailable for $source; the persisted source cursor will be retried."
+              fi
+            done
+          done
