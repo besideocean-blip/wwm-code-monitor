@@ -16,6 +16,11 @@ name: Scan WWM official YouTube
           - dry-run
           - test
 
+      recover_message_url:
+        description: "影片傳送結果不明時，填入已存在的原訊息連結補記回執（不重送）"
+        type: string
+        required: false
+
 permissions:
   contents: read
   issues: write
@@ -41,6 +46,8 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Test durable Discord delivery
+        run: python -m unittest discover -s test -p test_delivery_receipts.py
       - name: Scan official YouTube
         env:
           PYTHONUNBUFFERED: "1"
@@ -52,5 +59,6 @@ jobs:
           # 以下 Variables 可留白，預設已填入官方頻道 ID。
           YOUTUBE_CHANNEL_ID: ${{ vars.YOUTUBE_CHANNEL_ID }}
           YOUTUBE_STATE_ISSUE_NUMBER: ${{ vars.YOUTUBE_STATE_ISSUE_NUMBER }}
+          YOUTUBE_RECOVER_MESSAGE_URL: ${{ inputs.recover_message_url }}
           YOUTUBE_MONITOR_MODE: ${{ inputs.mode || 'scan' }}
         run: python scan_youtube.py

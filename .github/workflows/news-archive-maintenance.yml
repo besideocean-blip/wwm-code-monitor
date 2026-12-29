@@ -3,7 +3,7 @@
 name: Tea news archive maintenance
 on:
   schedule:
-    - cron: '19,49 * * * *'
+    - cron: '21,51 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,17 +15,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Refresh website source archives independently
-        shell: bash
-        run: |
-          # The website implements bounded jobs, leases, persistent failure state
-          # and retry backoff. No notification delivery path exists here.
-          for round in 1 2; do
-            for source in official mainland youtube bahamut; do
-              if curl --fail --silent --show-error --connect-timeout 5 --max-time 25                 "https://ruanni-yanwu-teahouse.besideocean.chatgpt.site/api/news-archive?source=$source"                 -o "/tmp/tea-news-$source.json"; then
-                python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); print(j.get("source"),len(j.get("items",[])),[(x.get("key"),x.get("failures")) for x in j.get("health",[]) if x.get("failures")])' "/tmp/tea-news-$source.json" || true
-              else
-                echo "::warning::Archive transport unavailable for $source; the persisted source cursor will be retried."
-              fi
-            done
-          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify archive recovery without production writes
+        run: python -m unittest discover -s test -p test_news_archive_maintenance.py
+      - name: Restore small incident checkpoint
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .cache/news-archive-health/state.json
+          key: tea-news-health-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: tea-news-health-v1-
+      - name: Refresh website archives and distinguish confirmed health
+        id: refresh
+        env:
+          ARCHIVE_HEALTH_CHECKPOINT: .cache/news-archive-health/state.json
+        run: python news_archive_maintenance.py
+      - name: Preserve incident transitions only
+        if: always() && steps.refresh.outputs.checkpoint_changed == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .cache/news-archive-health/state.json
+          key: tea-news-health-v1-${{ github.run_id }}-${{ github.run_attempt }}

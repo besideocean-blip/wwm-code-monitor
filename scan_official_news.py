@@ -7,6 +7,8 @@ preview/preview-routing (read-only). State lives in the existing dedicated Issue
 
 from __future__ import annotations
 
+from delivery_receipts import validate_claims,validate_receipts,merge_receipts,send_once,locate_receipt,confirm_receipt
+
 import argparse
 import copy
 import hashlib
@@ -403,6 +405,8 @@ def validate_state(state: Any) -> None:
     if len(state["seen"]) != len(set(state["seen"])):
         raise MonitorError("官網去重紀錄有重複識別碼，已停止。")
     validate_backfill_history(state)
+    try:validate_receipts(state,ID_PATTERN,ID_PATTERN)
+    except (ValueError,TypeError):raise MonitorError("一般公告訊息回執損壞，保留原紀錄。") from None
     updates = state.get("forum_updates", {})
     if not isinstance(updates, dict):
         raise MonitorError("論壇修訂回執格式錯誤，保留原紀錄。")
@@ -460,6 +464,7 @@ def validate_state(state: Any) -> None:
             if (not isinstance(receipts, list) or any(not isinstance(receipt, str) or
                     not ID_PATTERN.fullmatch(receipt) for receipt in receipts)):
                 raise ValueError
+            validate_claims(entry,ID_PATTERN)
             if "routing_pending" in entry and entry["routing_pending"] is not True:
                 raise ValueError
             if "routing" in entry:
@@ -551,6 +556,10 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
                         if field in pending[key] and pending[key][field] != entry[field]:
                             raise MonitorError("官網分流快照或待確認傳送有衝突，已保留原紀錄。")
                         pending[key][field] = copy.deepcopy(entry[field])
+                claims=set(pending[key].get("delivery_claims",[]))|set(entry.get("delivery_claims",[]))
+                claims-=set(pending[key]["delivered_to"])|set(entry["delivered_to"])
+                if claims:pending[key]["delivery_claims"]=sorted(claims)
+                else:pending[key].pop("delivery_claims",None)
                 if entry.get("routing_pending") and "routing" not in pending[key]:
                     pending[key]["routing_pending"] = True
                 if "routing" in pending[key]:
@@ -560,6 +569,9 @@ def merge_states(states: list[dict[str, Any]]) -> dict[str, Any]:
     merged = {"schema": 1, "source": SOURCE_URL,
               "initialized_at": states[0]["initialized_at"],
               "seen": sorted(seen), "pending": pending}
+    try:receipts=merge_receipts(states)
+    except ValueError:raise MonitorError("一般公告訊息回執衝突，保留原紀錄。") from None
+    if receipts:merged["delivery_receipts"]=receipts
     if history:
         merged["pvp_history"] = history
     updates = {}
@@ -704,11 +716,12 @@ def discord_payload(article: Article, *, test: bool = False) -> dict[str, Any]:
     }
 
 
-def send_discord(http: HTTPClient, webhook: str, article: Article, *, test: bool = False) -> None:
+def send_discord(http: HTTPClient, webhook: str, article: Article, *, test: bool = False) -> str:
     result = http.json(webhook, "Discord", method="POST",
                        payload=discord_payload(article, test=test))
-    if not isinstance(result, dict) or not result.get("id"):
+    if not isinstance(result, dict) or not re.fullmatch(r"[0-9]{17,20}",str(result.get("id",""))):
         raise MonitorError("Discord 未確認訊息建立結果，未記錄為推播成功。")
+    return str(result["id"])
 
 
 @dataclass(frozen=True)
@@ -1395,12 +1408,11 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
                         raise
                     for url, target_key in targets:
                         if target_key not in entry["delivered_to"]:
-                            send(url, article)
-                            entry["delivered_to"].append(target_key)
-                            store.save(state)
-                    image_review += 1
-                    print("::warning::圖片公告已確認一般公告推播回執，戰鬥章節待核對；"
-                          "未送往論壇，後續掃描會再檢查正文。｜" + article.title + "｜" + article.url)
+                            send_once(state,entry,key,target_key,lambda:send(url,article),store.save,encode_state,MonitorError)
+                    if all(target_key in entry["delivered_to"] for _,target_key in targets):
+                        image_review += 1
+                        print("圖片公告已確認一般公告推播回執，戰鬥章節待核對；"
+                              "未送往論壇，後續掃描會再檢查正文。｜" + article.title + "｜" + article.url)
                     continue
                 del entry["routing_pending"]
                 store.save(state)
@@ -1411,9 +1423,9 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
             if routing["kind"] != "balance" and not entry.get("backfill_request"):
                 for url, target_key in targets:
                     if target_key not in entry["delivered_to"]:
-                        send(url, article)
-                        entry["delivered_to"].append(target_key)
-                        store.save(state)
+                        send_once(state,entry,key,target_key,lambda:send(url,article),store.save,encode_state,MonitorError)
+                if entry.get("delivery_claims") or any(target_key not in entry["delivered_to"] for _,target_key in targets):
+                    continue
             if needs_forum:
                 if forum is None:
                     continue
@@ -1467,6 +1479,8 @@ def process_scan(articles: list[Article], store: GitHubIssueStore, state: dict[s
                f"待發 {len(state['pending'])} 篇。")
     if image_review:
         message += f" 其中 {image_review} 篇圖片公告已送一般公告，僅戰鬥分流待核對。"
+    uncertain=sum(len(e.get("delivery_claims",[])) for e in state["pending"].values())
+    if uncertain:message += f" 一般公告傳送結果待確認 {uncertain} 個目的地；不自動重送。"
     if errors:
         raise MonitorError(message + "部分公告保留待重試：" + errors[0])
     return message
@@ -1636,8 +1650,11 @@ def main() -> int:
     parser.add_argument("--mode", choices=("scan", "test", "preview", "preview-routing", "test-pvp"), default="scan")
     parser.add_argument("--article-url", default="")
     parser.add_argument("--recover-pvp-message-url", default="")
+    parser.add_argument("--recover-news-message-url", default="")
     args = parser.parse_args()
     try:
+        if (args.recover_news_message_url or args.recover_pvp_message_url) and args.mode!="scan":raise MonitorError("回執復原僅支援 scan 模式，且不發送訊息。")
+        if args.recover_news_message_url and args.recover_pvp_message_url:raise MonitorError("一次僅復原一個訊息回執。")
         http = HTTPClient()
         if args.mode in {"preview", "preview-routing"}:
             articles = fetch_news(http)
@@ -1695,7 +1712,12 @@ def main() -> int:
                 else:
                     store = GitHubIssueStore(http,os.environ.get("GITHUB_TOKEN", ""),os.environ.get("GITHUB_REPOSITORY", ""))
                     state = store.load()
-                    if args.recover_pvp_message_url:
+                    if args.recover_news_message_url:
+                        if state is None:raise MonitorError("缺少原去重紀錄，無法復原。")
+                        key,entry,target,message_id=locate_receipt(args.recover_news_message_url,[(u,webhook_key(u)) for u in webhooks],list(state["pending"].items()),lambda e:e["article"]["url"],lambda u:http.json(u,"Discord"),MonitorError)
+                        confirm_receipt(state,entry,key,target,message_id,store.save)
+                        message="已核對一般公告原訊息並補記回執，未重送。"
+                    elif args.recover_pvp_message_url:
                         if state is None or forum is None:
                             raise MonitorError("缺少既有去重紀錄或止戈論壇設定，無法復原。")
                         message = recover_pvp(http,store,state,forum,args.recover_pvp_message_url)

@@ -119,7 +119,7 @@ class ExtractionTests(unittest.TestCase):
 class QueueTests(unittest.TestCase):
     def setUp(self):self.old=article('歷史公告','old');self.state=m.new_state([self.old]);self.sent=[];self.forum_sent=[];self.store=Store(self.state)
     def scan(self,articles,route=lambda a:plan('news'),forum=PVP,send_forum=None):
-        def news(url,a):self.sent.append(a.key)
+        def news(url,a):self.sent.append(a.key);return "123456789012345678"
         def pvp(target,a,r):self.forum_sent.append(a.key)
         with contextlib.redirect_stdout(io.StringIO()):return m.process_scan(articles,self.store,self.state,[NEWS],news,route=route,forum=forum,send_forum=send_forum or pvp)
     def test_baseline_and_existing_history_are_never_backfilled_to_new_forum(self):
@@ -233,7 +233,7 @@ class BackfillTests(unittest.TestCase):
         def post(target,a,r):
             self.posts.append(a.key)
             return {'id':THREAD,'channel_id':THREAD}
-        with contextlib.redirect_stdout(io.StringIO()):return m.process_scan(self.articles,self.store,self.state,[NEWS],lambda url,a:self.news.append(a.key),route=lambda a:self.fail('historical snapshot must not be re-fetched'),forum=PVP,send_forum=send or post,finish_forum=lambda *args:None)
+        with contextlib.redirect_stdout(io.StringIO()):return m.process_scan(self.articles,self.store,self.state,[NEWS],lambda url,a:(self.news.append(a.key) or "123456789012345678"),route=lambda a:self.fail('historical snapshot must not be re-fetched'),forum=PVP,send_forum=send or post,finish_forum=lambda *args:None)
     def test_explicit_history_is_forum_only_and_keeps_the_original_seen_baseline(self):
         before=copy.deepcopy(self.state['seen']);self.assertEqual(self.queue(),1)
         self.assertEqual(self.queue(),0);self.assertEqual(len(self.http.calls),1)
@@ -399,9 +399,9 @@ class CombatForumTests(unittest.TestCase):
             if attempt[0]==1:raise m.MonitorError('temporary segment error')
             self.assertEqual(entry['pvp_message']['message_id'],THREAD)
         with contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(m.MonitorError):m.process_scan([old,self.a],store,state,[NEWS],lambda *args:news.append(True),route=lambda a:routing,forum=PVP,send_forum=post,finish_forum=finish)
+            with self.assertRaises(m.MonitorError):m.process_scan([old,self.a],store,state,[NEWS],lambda *args:(news.append(True) or "123456789012345678"),route=lambda a:routing,forum=PVP,send_forum=post,finish_forum=finish)
             state=copy.deepcopy(store.saved)
-            m.process_scan([old,self.a],store,state,[NEWS],lambda *args:news.append(True),route=lambda a:self.fail('must keep snapshot'),forum=PVP,send_forum=post,finish_forum=finish)
+            m.process_scan([old,self.a],store,state,[NEWS],lambda *args:(news.append(True) or "123456789012345678"),route=lambda a:self.fail('must keep snapshot'),forum=PVP,send_forum=post,finish_forum=finish)
         self.assertEqual(len(posts),1);self.assertEqual(len(news),1);self.assertEqual(state['pending'],{})
 
 class FlowCardTests(unittest.TestCase):

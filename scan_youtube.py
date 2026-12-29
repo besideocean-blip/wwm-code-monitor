@@ -8,7 +8,10 @@
 
 from __future__ import annotations
 
+from delivery_receipts import validate_claims,validate_receipts,send_once,locate_receipt,confirm_receipt,merge_receipts
+
 import argparse
+import copy
 import hashlib
 import http.client
 import json
@@ -288,6 +291,10 @@ def validate_state(state: Any, channel_id: str) -> dict[str, Any]:
         delivered = item.get("delivered_to")
         if not isinstance(delivered, list) or any(not isinstance(x, str) or not TARGET_PATTERN.fullmatch(x) for x in delivered) or len(delivered) != len(set(delivered)):
             raise MonitorError("YouTube 目的地成功紀錄損壞。")
+        try:validate_claims(item,TARGET_PATTERN)
+        except (ValueError,TypeError):raise MonitorError("YouTube 待確認傳送紀錄損壞。") from None
+    try:validate_receipts(state,VIDEO_PATTERN,TARGET_PATTERN)
+    except (ValueError,TypeError):raise MonitorError("YouTube 訊息回執損壞。") from None
     return state
 
 
@@ -311,6 +318,35 @@ def decode_state(body: str, channel_id: str) -> dict[str, Any]:
         return validate_state(json.loads(match.group(1)), channel_id)
     except json.JSONDecodeError:
         raise MonitorError("YouTube 狀態 JSON 損壞；不會自動重設。") from None
+
+
+def merge_youtube_states(states,channel_id):
+    if not states:raise MonitorError("沒有可驗證的 YouTube 去重紀錄。")
+    for state in states:validate_state(state,channel_id)
+    merged=copy.deepcopy(min(states,key=lambda s:parse_date(s["initialized_at"])))
+    merged["seen_video_ids"]=list(dict.fromkeys(v for s in sorted(states,key=lambda s:parse_date(s["initialized_at"])) for v in s["seen_video_ids"]))
+    pending={}
+    for state in states:
+        for entry in state["pending"]:
+            key=entry["video_id"]
+            # A legacy seen marker alone cannot prove whether another pending
+            # copy was delivered: preserve originals and stop, rather than resend.
+            if any(key in other["seen_video_ids"] and not any(e["video_id"]==key for e in other["pending"]) for other in states):
+                raise MonitorError("YouTube 歷史與待發紀錄衝突；保留原紀錄，不自動重送。")
+            if key not in pending:pending[key]=copy.deepcopy(entry);continue
+            prior=pending[key]
+            if any(prior[f]!=entry[f] for f in ("title","published","description")):
+                raise MonitorError("YouTube 待發快照衝突；保留原紀錄。")
+            prior["delivered_to"]=sorted(set(prior["delivered_to"])|set(entry["delivered_to"]))
+            claims=sorted((set(prior.get("delivery_claims",[]))|set(entry.get("delivery_claims",[])))-set(prior["delivered_to"]))
+            if claims:prior["delivery_claims"]=claims
+            else:prior.pop("delivery_claims",None)
+    merged["pending"]=sorted(pending.values(),key=lambda e:(e["published"],e["video_id"]))
+    try:receipts=merge_receipts(states)
+    except ValueError:raise MonitorError("YouTube 訊息回執衝突；保留原紀錄。") from None
+    if receipts:merged["delivery_receipts"]=receipts
+    encode_state(merged)
+    return merged
 
 
 class GitHubState:
@@ -342,25 +378,28 @@ class GitHubState:
             raise MonitorError("GitHub 回應不是有效 JSON。") from None
 
     def load(self) -> dict[str, Any] | None:
-        if self.issue_number is not None:
-            candidates = [self.request(f"/issues/{self.issue_number}")]
-        else:
-            candidates = []
-            for page in range(1, 101):
-                issues = self.request(f"/issues?state=all&per_page=100&page={page}")
-                if not isinstance(issues, list):
-                    raise MonitorError("GitHub Issue 清單格式異常。")
-                candidates.extend(x for x in issues if x.get("title") == STATE_TITLE and "pull_request" not in x)
-                if len(issues) < 100:
-                    break
-            else:
-                raise MonitorError("Issue 太多；請設定 YOUTUBE_STATE_ISSUE_NUMBER，避免誤判為首次啟動。")
-        if not candidates:
-            return None
-        if len(candidates) != 1 or candidates[0].get("title") != STATE_TITLE or "pull_request" in candidates[0]:
-            raise MonitorError("YouTube 狀態 Issue 重複或指定錯誤；請保留唯一紀錄。")
-        self.issue_number = candidates[0]["number"]
-        return decode_state(candidates[0].get("body") or "", self.channel_id)
+        # Older duplicate state Issues exist. Read all and keep the union,
+        # even if a configured canonical Issue is used; never delete originals.
+        configured=self.issue_number
+        candidates={}
+        for page in range(1,101):
+            issues=self.request(f"/issues?state=all&per_page=100&page={page}")
+            if not isinstance(issues,list):raise MonitorError("GitHub Issue 清單格式異常。")
+            for issue in issues:
+                if issue.get("title")==STATE_TITLE and "pull_request" not in issue:
+                    if type(issue.get("number")) is not int:raise MonitorError("YouTube 狀態 Issue 編號錯誤。")
+                    candidates[issue["number"]]=issue
+            if len(issues)<100:break
+        else:raise MonitorError("Issue 太多；保留原去重紀錄。")
+        if configured is not None and configured not in candidates:
+            raise MonitorError("指定 YouTube 去重 Issue 缺失；不會自動建立新紀錄。")
+        if not candidates:return None
+        self.issue_number=configured or min(candidates)
+        states={num:decode_state(i.get("body") or "",self.channel_id) for num,i in candidates.items()}
+        canonical=states[self.issue_number]
+        state=merge_youtube_states(list(states.values()),self.channel_id) if len(states)>1 else canonical
+        self.needs_merge=state!=canonical
+        return state
 
     def save(self, state: dict[str, Any]) -> None:
         body = encode_state(validate_state(state, self.channel_id))
@@ -396,15 +435,16 @@ def build_payload(video: Video, *, test: bool = False) -> dict[str, Any]:
     }
 
 
-def post_discord(destination: Destination, payload: dict[str, Any]) -> None:
+def post_discord(destination: Destination, payload: dict[str, Any]) -> str:
     # wait=true 要求 Discord 回傳已建立訊息；204 不視為確定送達。
     raw = http_request(destination.url + "?wait=true", label="Discord", method="POST", payload=payload, safe_retry=False)
     try:
         message = json.loads(raw)
     except ValueError:
         raise MonitorError("Discord 未回傳訊息確認，發送結果不明。") from None
-    if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not message["id"].isdigit():
+    if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not re.fullmatch(r"[0-9]{17,20}",message["id"]):
         raise MonitorError("Discord 未回傳訊息 ID，發送結果不明。")
+    return message["id"]
 
 
 def write_summary(lines: list[str]) -> None:
@@ -460,7 +500,7 @@ def scan(
     if dry_run:
         write_summary(lines + ["- dry-run：不發送 Discord、不保存狀態。"])
         return
-    if new_videos or historical:
+    if new_videos or historical or getattr(storage,"needs_merge",False):
         # 先保存歷史與待送快照；下一次即使影片離開最近清單，仍可重試。
         storage.save(state)
 
@@ -474,23 +514,25 @@ def scan(
                 continue
             video = Video(item["video_id"], item["title"], item["published"], item["description"])
             try:
-                post_discord(destination, build_payload(video))
+                if not send_once(state,item,item["video_id"],destination.key,
+                                 lambda:post_discord(destination,build_payload(video)),storage.save,encode_state,MonitorError):
+                    continue
             except MonitorError as error:
                 failed.add(destination.key)
                 failures.append(f"目的地 {index}：{error}")
                 continue
-            item["delivered_to"].append(destination.key)
-            if active_keys.issubset(set(item["delivered_to"])):
+            if not item.get("delivery_claims") and active_keys.issubset(set(item["delivered_to"])):
                 state["pending"].remove(item)
             # 每一個目的地送成功即保存；保存失敗直接中止，不發下一則。
             storage.save(state)
             sent += 1
-        if item in state["pending"] and active_keys.issubset(set(item["delivered_to"])):
+        if item in state["pending"] and not item.get("delivery_claims") and active_keys.issubset(set(item["delivered_to"])):
             # 已移除失敗 Webhook 時，可結清剩餘目的地已送達的影片。
             state["pending"].remove(item)
             storage.save(state)
 
-    write_summary(lines + [f"- 本次成功推播：{sent} 則；尚待完成：{len(state['pending'])} 部。", *[f"- {message}" for message in failures]])
+    uncertain=sum(len(i.get("delivery_claims",[])) for i in state["pending"])
+    write_summary(lines + [f"- 本次成功推播：{sent} 則；尚待完成：{len(state['pending'])} 部；傳送結果待確認：{uncertain} 個目的地（不自動重送）。", *[f"- {message}" for message in failures]])
     if failures:
         raise MonitorError("部分 Discord 目的地失敗；成功紀錄已保存，待送項目會在下次 scan 重試。")
 
@@ -498,8 +540,10 @@ def scan(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("scan", "dry-run", "test"), default=os.getenv("YOUTUBE_MONITOR_MODE") or "scan")
+    parser.add_argument("--recover-message-url", default=os.getenv("YOUTUBE_RECOVER_MESSAGE_URL",""))
     args = parser.parse_args(argv)
     try:
+        if args.recover_message_url and args.mode!="scan":raise MonitorError("回執復原僅支援 scan 模式，且不發送訊息。")
         if args.mode not in ("scan", "dry-run", "test"):
             raise MonitorError("YOUTUBE_MONITOR_MODE 必須是 scan、dry-run 或 test。")
         channel_id = os.getenv("YOUTUBE_CHANNEL_ID", "").strip() or DEFAULT_CHANNEL_ID
@@ -524,7 +568,14 @@ def main(argv: list[str] | None = None) -> int:
             channel_id,
             os.getenv("YOUTUBE_STATE_ISSUE_NUMBER", "").strip(),
         )
-        scan(storage, channel_id, destinations, dry_run=args.mode == "dry-run")
+        if args.recover_message_url:
+            if args.mode!="scan":raise MonitorError("回執復原僅支援 scan 模式，且不發送訊息。")
+            state=storage.load()
+            if not state:raise MonitorError("缺少原去重紀錄，無法復原。")
+            key,entry,target,message_id=locate_receipt(args.recover_message_url,[(d.url,d.key) for d in destinations],[(e["video_id"],e) for e in state["pending"]],lambda e:"https://www.youtube.com/watch?v="+e["video_id"],lambda u:json.loads(http_request(u,label="Discord")),MonitorError)
+            confirm_receipt(state,entry,key,target,message_id,storage.save)
+            write_summary(["- 已核對原影片訊息並補記回執，未重送。"])
+        else:scan(storage, channel_id, destinations, dry_run=args.mode == "dry-run")
         return 0
     except MonitorError as error:
         write_summary([f"- 執行失敗：{error}"])

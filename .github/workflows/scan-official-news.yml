@@ -6,6 +6,8 @@ on:
   push:
     paths:
       - scan_official_news.py
+      - delivery_receipts.py
+      - test/test_delivery_receipts.py
       - official-pvp-backfill.json
       - official-forum-updates.json
       - official-forum-settings.json
@@ -21,6 +23,10 @@ on:
         options: [scan, test, test-pvp, preview, preview-routing]
       article_url:
         description: "選填；preview-routing／test-pvp 指定台港澳官網公告網址"
+        type: string
+        required: false
+      recover_news_message_url:
+        description: "一般公告送出結果不明時，填入已存在的原訊息連結補記回執（不重送）"
         type: string
         required: false
       recover_pvp_message_url:
@@ -53,10 +59,13 @@ jobs:
           python-version: "3.12"
       - name: Test official news routing
         run: python -m unittest discover -s test -p test_official_news.py
+      - name: Test durable Discord delivery
+        run: python -m unittest discover -s test -p test_delivery_receipts.py
       - name: Scan official news
         env:
-          MODE: ${{ inputs.mode || 'scan' }}
+          MODE: ${{ github.event_name == 'push' && 'preview' || inputs.mode || 'scan' }}
           ARTICLE_URL: ${{ inputs.article_url }}
+          RECOVER_NEWS_MESSAGE_URL: ${{ inputs.recover_news_message_url }}
           RECOVER_PVP_MESSAGE_URL: ${{ inputs.recover_pvp_message_url }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -64,4 +73,4 @@ jobs:
           PVP_DISCORD_WEBHOOK_URL: ${{ secrets.PVP_DISCORD_WEBHOOK_URL }}
           PVP_DISCORD_BOT_TOKEN: ${{ secrets.PVP_DISCORD_BOT_TOKEN || secrets.DISCORD_BOT_TOKEN }}
           PYTHONUNBUFFERED: "1"
-        run: python scan_official_news.py --mode "$MODE" --article-url "$ARTICLE_URL" --recover-pvp-message-url "$RECOVER_PVP_MESSAGE_URL"
+        run: python scan_official_news.py --mode "$MODE" --article-url "$ARTICLE_URL" --recover-pvp-message-url "$RECOVER_PVP_MESSAGE_URL" --recover-news-message-url "$RECOVER_NEWS_MESSAGE_URL"
