@@ -2,6 +2,7 @@ import {
   YAR_PUBLIC_URL,
   fetchYarSnapshot,
   normalizeCode,
+  isFatalSourceError,
 } from "./monitor.js";
 import { fetchBahamutReplies } from "./bahamut.js";
 import { fetchYarDiscord } from "./yar-discord.js";
@@ -306,14 +307,16 @@ export async function scanSources(previousState, {
         console.log(`${source.name} source loaded.`);
       }
     } else {
+      if (isFatalSourceError(result.reason)) throw result.reason;
       const message = `${source.name}: ${result.reason?.message ?? "source read failed"}`;
       output.failures.push(message);
       console.warn(`Source failed: ${message}`);
     }
   }
   for (const warning of [...output.failures, ...output.warnings]) {
-    // Visible annotation even if the other endpoint/source recovered successfully.
-    console.warn(`::warning::${warning.replace(/[\r\n]/g, " ")}`);
+    // Always log details. Annotations are emitted by main after applying the
+    // persisted notification cooldown, not once per fetch or endpoint.
+    console.warn(warning.replace(/[\r\n]/g, " "));
   }
   if (!allowAllFailed && !output.yarEntries && !output.yarDiscord && !output.bahamut) {
     throw new Error(`All configured sources failed; state unchanged. ${output.failures.join(" | ")}`);
@@ -321,30 +324,39 @@ export async function scanSources(previousState, {
   return output;
 }
 
-// Persist only small health metadata in the same state Issue. A source's
-// changing HTTP errors belong to the same episode until a successful read.
+// Persist bounded health metadata in the same state Issue. A successful read
+// closes the incident, but must not erase its six-hour notification cooldown.
+// A total outage has an independent clock so a recent partial outage cannot
+// suppress escalation on the first complete loss of coverage.
 export function updateSourceHealth(previousHealth, snapshot, now) {
   const health = { ...previousHealth };
   const alerts = [];
   const recovered = [];
   const at = Date.parse(now);
-  for (const name of snapshot.attempted) {
-    const failure = snapshot.failures.find((message) => message.startsWith(`${name}:`));
+  const allFailed = snapshot.attempted.length > 0 && snapshot.attempted.every(name =>
+    snapshot.failures.some(message => message.startsWith(`${name}:`)));
+  const update = (name, failure) => {
     const prior = health[name];
-    if (!failure) {
-      if (prior) recovered.push(name);
-      delete health[name];
-      continue;
-    }
     const alertedAt = Date.parse(prior?.lastAlertAt);
-    const shouldAlert = !Number.isFinite(alertedAt) || at - alertedAt >= SOURCE_ALERT_INTERVAL_MS || at < alertedAt;
+    const onCooldown = Number.isFinite(alertedAt) && at >= alertedAt && at - alertedAt < SOURCE_ALERT_INTERVAL_MS;
+    if (!failure) {
+      if (prior?.firstFailureAt) recovered.push(name);
+      if (onCooldown) health[name] = { lastAlertAt: prior.lastAlertAt };
+      else delete health[name];
+      return false;
+    }
     health[name] = {
       firstFailureAt: prior?.firstFailureAt ?? now,
-      lastAlertAt: shouldAlert ? now : prior.lastAlertAt,
+      lastAlertAt: onCooldown ? prior.lastAlertAt : now,
     };
-    if (shouldAlert) alerts.push(name);
+    return !onCooldown;
+  };
+  for (const name of snapshot.attempted) {
+    const degraded = [...snapshot.failures, ...(snapshot.warnings ?? [])].some(message => message.startsWith(`${name}:`));
+    if (update(name, degraded)) alerts.push(name);
   }
-  return { health, alerts, recovered };
+  const totalAlert = update("allSources", allFailed);
+  return { health, alerts, recovered, totalAlert, allFailed };
 }
 
 async function writeScanSummary(snapshot, result, dryRun, healthStatus) {
@@ -418,14 +430,20 @@ export async function main() {
   const result = allFailed
     ? { state: { ...(stored.state ?? { initialized: false, codes: [] }) }, announcements: [] }
     : reconcileAutomaticState(stored.state, snapshot, now);
-  const { health, alerts, recovered } = updateSourceHealth(stored.state?.sourceHealth, snapshot, now);
+  const { health, alerts, recovered, totalAlert } = updateSourceHealth(stored.state?.sourceHealth, snapshot, now);
   result.state.sourceHealth = health;
   const healthStatus = snapshot.failures.length
-    ? `${allFailed ? "全部來源失敗" : "部分來源異常"}；${alerts.length ? "首次／6 小時提醒：" + alerts.join(", ") : "持續異常，已通報，暫不重複通知"}`
-    : snapshot.warnings.length ? "備援來源正常（請留意端點警示）" : "正常";
+    ? allFailed
+      ? `全部來源失敗（重大異常，未推進紀錄）；${totalAlert ? "首次／6 小時重大提醒" : "通知冷卻中，仍未恢復"}`
+      : `部分完成（可用來源正常處理）；${alerts.length ? "首次／6 小時警示：" + alerts.join(", ") : "異常通知冷卻中"}`
+    : snapshot.warnings.length ? `備援來源正常（端點異常）；${alerts.length ? "首次／6 小時警示：" + alerts.join(", ") : "異常通知冷卻中"}` : "正常";
   encodeState(result.state);
   await writeScanSummary(snapshot, result, dryRun, healthStatus);
-  if (recovered.length) console.log(`Source recovered: ${recovered.join(", ")}.`);
+  if (recovered.length) console.log(`Source recovered: ${recovered.map(name => name === "allSources" ? "overall coverage" : name).join(", ")}.`);
+  for (const name of alerts) {
+    const details = [...snapshot.failures, ...snapshot.warnings].filter(message => message.startsWith(`${name}:`)).join(" | ");
+    console.warn(`::warning::${details.replace(/[\r\n]/g, " ")}`);
+  }
 
   if (dryRun) {
     if (snapshot.attempted.includes("YAR Discord") && !snapshot.yarDiscord) throw new Error("YAR Discord unavailable; preview incomplete.");
@@ -447,11 +465,12 @@ export async function main() {
   // Keep the previous cursor/seen history if Discord fails, so a later scan retries.
   await saveState(repository, githubToken, stored.issue, result.state);
   console.log("Source sync complete; state saved.");
-  // First occurrence and periodic reminders are failures for GitHub's
-  // notification mechanism. Repeats retain warning annotations and summary.
-  // State/Discord errors above are never suppressed by this cooldown.
-  if (alerts.length) {
-    throw new Error(`Source unavailable or stale: ${alerts.join(", ")}; successful progress saved; failed source state unchanged.`);
+  // A partial result is successful, not a failed job. Only total coverage
+  // loss triggers the throttled GitHub failure notification; every repeat
+  // remains explicitly degraded in the summary. State/Discord/program errors
+  // above are never suppressed by this cooldown.
+  if (totalAlert) {
+    throw new Error(`All configured sources failed: ${snapshot.attempted.join(", ")}; state history and cursors unchanged.`);
   }
 
 }
@@ -462,3 +481,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exitCode = 1;
   });
 }
+

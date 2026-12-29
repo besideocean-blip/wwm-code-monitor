@@ -16,6 +16,16 @@ const YAR_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 
+// Explicit local configuration/state faults and unexpected programming errors
+// must not be downgraded to a temporary external-source warning. Transport
+// exceptions are already wrapped by the source HTTP clients; malformed remote
+// JSON can legitimately throw SyntaxError and use a fallback.
+export class SourceConfigurationError extends Error {}
+export function isFatalSourceError(error) {
+  return error instanceof SourceConfigurationError || error instanceof TypeError ||
+    error instanceof ReferenceError || error instanceof RangeError;
+}
+
 const BLOCKED_TOKENS = new Set([
   "ACTIVE",
   "BUTTON",
@@ -428,13 +438,17 @@ export async function fetchYarSnapshot(fetchImpl = fetch, options = {}) {
     const feed = await read({ label: "public JSON feed", url: YAR_FEED_URL, parse: JSON.parse });
     return { ...feed, warnings: [] };
   } catch (error) {
+    if (isFatalSourceError(error)) throw error;
     failures.push(`public JSON feed: ${error.message}`);
   }
   const results = await Promise.allSettled(candidates.map(read));
   const snapshots = [];
   for (const [index, result] of results.entries()) {
     if (result.status === "fulfilled") snapshots.push(result.value);
-    else failures.push(`${candidates[index].label}: ${result.reason?.message ?? "read failed"}`);
+    else {
+      if (isFatalSourceError(result.reason)) throw result.reason;
+      failures.push(`${candidates[index].label}: ${result.reason?.message ?? "read failed"}`);
+    }
   }
   snapshots.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   let selected = snapshots[0];
@@ -458,6 +472,7 @@ export async function fetchYarSnapshot(fetchImpl = fetch, options = {}) {
         found = true;
         break;
       } catch (error) {
+        if (isFatalSourceError(error)) throw error;
         failures.push(`${candidate.label}: ${error.message}`);
       }
     }
@@ -556,3 +571,4 @@ export function reconcileSourceState(previousState, currentEntries, now, sourceU
 }
 
 export { ARLEN_URL, PC_GAMER_URL, SOURCE_URL, YAR_URL, YAR_PUBLIC_URL };
+

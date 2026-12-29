@@ -292,27 +292,33 @@ test("the new API fallback recovers three missing codes, preserves deduplication
   assert.equal(messages.length, 1);
 });
 
-test("a source outage is visible even if Bahamut succeeds, preserving old YAR state", async (t) => {
+test("a partial source outage succeeds, sends healthy source codes, and preserves failed source state", async (t) => {
   installEnvironment(t, {});
   let saved;
+  const messages = [];
   t.mock.method(globalThis, "fetch", async (url, options = {}) => {
     const host = new URL(url).hostname;
     if (host === "api.github.com" && !options.method) return Response.json([issue]);
     if (["codes-feed.yar.gg", "wwmcodes.com", "codes.yar.gg"].includes(host)) return new Response("unavailable", { status: 403 });
-    if (host === "forum.gamer.com.tw") return new Response(`<section data-sn="10363"><a data-floor="363"></a><article><div class="c-article__content">謝謝</div></article></section>`);
+    if (host === "forum.gamer.com.tw") return new Response(`<section data-sn="10363"><a data-floor="363"></a><article><div class="c-article__content">謝謝</div></article></section><section data-sn="10364"><a data-floor="364"></a><article><div class="c-article__content">NEW2026</div></article></section>`);
+    if (host === "discord.com") { messages.push(JSON.parse(options.body).content); return new Response(null, { status: 204 }); }
     if (host === "api.github.com" && options.method === "PATCH") {
       saved = JSON.parse(JSON.parse(options.body).body.match(/\`\`\`json\s*([\s\S]*?)\s*\`\`\`/)[1]);
       return Response.json({ number: 1 });
     }
     throw new Error("Unexpected request");
   });
-  await assert.rejects(main(), /Source unavailable or stale: YAR/);
+  await main();
   assert.equal(saved.scannedSourceUrl, previous.scannedSourceUrl);
-  assert.deepEqual(saved.codes, previous.codes);
-  assert.equal(saved.bahamut.lastFloor, 363);
+  assert.deepEqual(saved.codes.find(code => code.code === "KNOWN2026"), previous.codes[0]);
+  assert.ok(saved.seenCodes.includes("NEW2026"));
+  assert.equal(saved.bahamut.lastFloor, 364);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /NEW2026/);
+  assert.ok(saved.sourceHealth.YAR.firstFailureAt);
 });
 
-test("same source outage alerts once, reminders after six hours and recovery resets it", () => {
+test("same source outage alerts once, even across recovery and different HTTP errors", () => {
   const snapshot = { attempted: ["YAR", "Bahamut"], failures: ["YAR: HTTP 403"] };
   const started = updateSourceHealth({}, snapshot, "2026-12-29T12:00:00Z");
   assert.deepEqual(started.alerts, ["YAR"]);
@@ -321,13 +327,39 @@ test("same source outage alerts once, reminders after six hours and recovery res
   assert.deepEqual(repeated.health, started.health);
   const allDown = updateSourceHealth(repeated.health, { ...snapshot, failures: ["YAR: HTTP 403", "Bahamut: HTTP 503"] }, "2026-12-29T12:20:00Z");
   assert.deepEqual(allDown.alerts, ["Bahamut"]);
+  assert.equal(allDown.totalAlert, true);
+  const flap = updateSourceHealth(allDown.health, { ...snapshot, failures: [] }, "2026-12-29T12:30:00Z");
+  assert.deepEqual(flap.recovered, ["YAR", "Bahamut", "allSources"]);
+  assert.deepEqual(flap.health.YAR, { lastAlertAt: started.health.YAR.lastAlertAt });
+  const relapse = updateSourceHealth(flap.health, { ...snapshot, failures: ["YAR: HTTP 503", "Bahamut: HTTP 403"] }, "2026-12-29T12:40:00Z");
+  assert.deepEqual(relapse.alerts, []);
+  assert.equal(relapse.totalAlert, false);
   const reminder = updateSourceHealth(allDown.health, snapshot, "2026-12-29T18:00:00Z");
   assert.deepEqual(reminder.alerts, ["YAR"]);
-  assert.deepEqual(reminder.recovered, ["Bahamut"]);
+  assert.deepEqual(reminder.recovered, ["Bahamut", "allSources"]);
+  const renewed = updateSourceHealth(reminder.health, { ...snapshot, failures: ["YAR: HTTP 403", "Bahamut: HTTP 503"] }, "2026-12-29T18:20:00Z");
+  assert.equal(renewed.totalAlert, true);
   const recovery = updateSourceHealth(reminder.health, { ...snapshot, failures: [] }, "2026-12-29T18:10:00Z");
-  assert.deepEqual(recovery.health, {});
   assert.deepEqual(recovery.recovered, ["YAR"]);
-  assert.deepEqual(updateSourceHealth(recovery.health, snapshot, "2026-12-29T18:20:00Z").alerts, ["YAR"]);
+  assert.deepEqual(updateSourceHealth(recovery.health, snapshot, "2026-12-29T18:20:00Z").alerts, []);
+  assert.deepEqual(updateSourceHealth(recovery.health, { ...snapshot, failures: [] }, "2026-12-30T00:20:00Z").health, {});
+});
+
+test("successful fallback endpoint warnings share the persistent source cooldown", () => {
+  const snapshot = { attempted: ["YAR"], failures: [], warnings: ["YAR: public feed returned HTTP 403"] };
+  const first = updateSourceHealth({}, snapshot, "2026-12-29T12:00:00Z");
+  assert.deepEqual(first.alerts, ["YAR"]);
+  assert.equal(first.totalAlert, false);
+  const repeat = updateSourceHealth(first.health, snapshot, "2026-12-29T12:10:00Z");
+  assert.deepEqual(repeat.alerts, []);
+  const outage = updateSourceHealth(repeat.health, { ...snapshot, failures: ["YAR: unavailable"], warnings: [] }, "2026-12-29T12:20:00Z");
+  assert.equal(outage.totalAlert, true);
+  assert.deepEqual(outage.alerts, []);
+});
+
+test("unexpected programming errors and invalid local cursor configuration fail despite a healthy source", async () => {
+  await assert.rejects(scanSources(null, { fetchYar: async () => { throw new TypeError("program defect"); }, fetchBahamut: async () => ({ posts: [] }), allowAllFailed: true }), /program defect/);
+  await assert.rejects(scanSources(null, { fetchYar: async () => [], maxPages: 0, allowAllFailed: true }), /BAHAMUT_MAX_PAGES/);
 });
 
 test("total outage persists health only, maintains all history, suppresses repeat notification, and catches up once", async (t) => {
@@ -350,10 +382,10 @@ test("total outage persists health only, maintains all history, suppresses repea
     if (host === "discord.com") { messages.push(JSON.parse(options.body).content); return new Response(null, { status: 204 }); }
     return new Response("blocked", {status: 403});
   });
-  await assert.rejects(main(), /Source unavailable or stale: YAR, Bahamut/);
+  await assert.rejects(main(), /All configured sources failed: YAR, Bahamut/);
   const {sourceHealth, ...history} = saved;
   assert.deepEqual(history, original);
-  assert.deepEqual(Object.keys(sourceHealth), ["YAR", "Bahamut"]);
+  assert.deepEqual(Object.keys(sourceHealth), ["YAR", "Bahamut", "allSources"]);
   await main();
   assert.equal(messages.length, 0);
   recovered = true;
@@ -361,7 +393,7 @@ test("total outage persists health only, maintains all history, suppresses repea
   assert.equal(messages.length, 1);
   assert.match(messages[0], /NEW2026/);
   assert.doesNotMatch(messages[0], /KNOWN2026|OLD2026/);
-  assert.deepEqual(saved.sourceHealth, {});
+  assert.ok(Object.values(saved.sourceHealth).every(item => item.lastAlertAt && !item.firstFailureAt));
   assert.equal(saved.scannedSourceUrl, YAR_URL);
   await main();
   assert.equal(messages.length, 1);
@@ -423,3 +455,50 @@ test("Discord intake preview is read-only; production sends before committing it
   await main();
   assert.deepEqual(writes,["state"]);
 });
+
+test("production Discord intake continues during intermittent Bahamut 403 without repeated annotations or codes", async (t) => {
+  const channel = "1458839484668838073";
+  const id = ((BigInt(Date.now()-1000) - 1420070400000n) << 22n).toString();
+  installEnvironment(t, { YAR_SOURCE_MODE: "discord", YAR_DISCORD_CHANNEL_ID: channel,
+    YAR_DISCORD_READER_TOKEN: "test_only_reader_token" });
+  let saved = { ...structuredClone(previous), expiredCodes: ["OLD2026"], seenCodes: ["KNOWN2026", "OLD2026"] };
+  let blocked = true;
+  let stateWriteFails = false;
+  const messages = [];
+  const annotations = [];
+  t.mock.method(console, "warn", (message) => { if (String(message).startsWith("::warning::")) annotations.push(message); });
+  t.mock.method(globalThis, "fetch", async (url, options={}) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === "api.github.com" && !options.method) return Response.json([{...issue, body: encodeState(saved)}]);
+    if (parsed.hostname === "api.github.com" && options.method === "PATCH") {
+      if (stateWriteFails) return new Response("unavailable", { status: 503 });
+      saved = JSON.parse(JSON.parse(options.body).body.match(/```json\s*([\s\S]*?)\s*```/)[1]);
+      return Response.json({ number: 1 });
+    }
+    if (parsed.hostname === "forum.gamer.com.tw") return blocked ? new Response("blocked", { status: 403 }) :
+      new Response('<section data-sn="10363"><a data-floor="363"></a><article><div class="c-article__content">謝謝</div></article></section>');
+    if (parsed.pathname === "/api/v10/channels/" + channel) return Response.json({ id: channel, type: 0, guild_id: "1" });
+    if (parsed.pathname.endsWith("/messages")) return Response.json([{ id, channel_id: channel, author: { id: YAR_BOT_ID, bot: true }, content: "`NEW2026`\n`KNOWN2026`\n`OLD2026`", embeds: [] }]);
+    if (parsed.hostname === "discord.com" && options.method === "POST") { messages.push(JSON.parse(options.body).content); return new Response(null, { status: 204 }); }
+    assert.fail("Unexpected request");
+  });
+  await main();
+  assert.equal(saved.yarDiscord.lastMessageId, id);
+  assert.deepEqual(saved.bahamut, previous.bahamut);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /NEW2026/);
+  assert.doesNotMatch(messages[0], /KNOWN2026|OLD2026/);
+  assert.equal(annotations.length, 1);
+  blocked = false;
+  await main();
+  assert.equal(saved.sourceHealth.Bahamut.firstFailureAt, undefined);
+  blocked = true;
+  await main();
+  assert.equal(annotations.length, 1);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(saved.expiredCodes, ["OLD2026"]);
+  // A real persistence fault is fatal even within the source cooldown.
+  stateWriteFails = true;
+  await assert.rejects(main(), /GitHub API returned HTTP 503/);
+});
+

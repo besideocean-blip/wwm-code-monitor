@@ -1,4 +1,4 @@
-import { looksLikeCode, normalizeCode } from "./monitor.js";
+import { looksLikeCode, normalizeCode, SourceConfigurationError } from "./monitor.js";
 
 // Verified from the invite on https://codes.yar.gg/discord.
 export const YAR_BOT_ID = "1554057185409892372";
@@ -106,12 +106,12 @@ export async function fetchYarDiscord(previous, {
 } = {}) {
   channelId = channelId?.trim();
   token = token?.trim();
-  if (!ID.test(channelId ?? "") || !token) throw new Error("Missing or invalid YAR Discord channel ID / reader token");
-  if (previous?.channelId && previous.channelId !== channelId) throw new Error("YAR Discord channel changed; review migration before scanning");
-  if (previous?.lastMessageId && !ID.test(previous.lastMessageId)) throw new Error("YAR Discord cursor invalid");
+  if (!ID.test(channelId ?? "") || !token) throw new SourceConfigurationError("Missing or invalid YAR Discord channel ID / reader token");
+  if (previous?.channelId && previous.channelId !== channelId) throw new SourceConfigurationError("YAR Discord channel changed; review migration before scanning");
+  if (previous?.lastMessageId && !ID.test(previous.lastMessageId)) throw new SourceConfigurationError("YAR Discord cursor invalid");
   const channel = await requestJson("/channels/" + channelId, token, fetchImpl, sleep);
   if (channel?.id !== channelId || channel.type !== 0 || !channel.guild_id) {
-    throw new Error("YAR Discord intake must be a server text channel");
+    throw new SourceConfigurationError("YAR Discord intake must be a server text channel");
   }
   const lower = previous?.lastMessageId ?? snowflakeAt(now - MAX_INITIAL_AGE_MS);
   let before;
@@ -142,3 +142,4 @@ export async function fetchYarDiscord(previous, {
   batches.reverse();
   return { channelId, lastMessageId: latest, pagesRead, batches };
 }
+

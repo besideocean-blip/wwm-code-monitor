@@ -4,6 +4,7 @@ import {
   htmlToText,
   looksLikeCode,
   normalizeCode,
+  SourceConfigurationError,
 } from "./monitor.js";
 
 export const BAHAMUT_LATEST_URL = `${SOURCE_URL}&last=1`;
@@ -228,11 +229,11 @@ export function parseBahamutPage(html, sourceUrl = BAHAMUT_LATEST_URL, { afterFl
 
 export async function fetchBahamutReplies(previous, { fetchImpl = fetch, maxPages = 8 } = {}) {
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 12) {
-    throw new Error("BAHAMUT_MAX_PAGES must be an integer from 1 to 12");
+    throw new SourceConfigurationError("BAHAMUT_MAX_PAGES must be an integer from 1 to 12");
   }
   const cursor = previous?.initialized ? previous.lastFloor : null;
   if (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1)) {
-    throw new Error("Saved Bahamut cursor is invalid; state was not changed");
+    throw new SourceConfigurationError("Saved Bahamut cursor is invalid; state was not changed");
   }
   const posts = new Map();
   let url = BAHAMUT_LATEST_URL;
@@ -256,3 +257,4 @@ export async function fetchBahamutReplies(previous, { fetchImpl = fetch, maxPage
   }
   throw new Error(`Bahamut needs more than ${maxPages} pages to catch up; cursor unchanged`);
 }
+

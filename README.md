@@ -138,12 +138,19 @@ is preserved so migrating URLs cannot reset the baseline. The destination link
 now points to the new site. Seen/expired history and the Bahamut cursor remain
 intact; near-limit Issue JSON is compacted losslessly rather than pruned.
 
-Every source failure is logged as a warning and in the Actions summary. The
-first failure per source and reminders at six-hour intervals fail the job to
-trigger GitHub notifications. Repeated outages retain a visible degraded
-summary but do not repeat failure emails; recovery resets the alert interval.
-If all sources fail, no cursor, timestamp or known code is advanced; only
-health metadata is saved. Discord and state write failures still fail normally.
+Every source failure is logged in the Actions summary and detailed log. If at
+least one source works, verified scan progress and new-code delivery continue;
+the run succeeds with a partial-completion summary instead of a failure email.
+Each degraded source (including fallback endpoint warnings) gets a warning
+annotation at most once every six hours, even when it briefly recovers. The
+first total outage and six-hour total-outage reminders fail the job independently
+of the per-source cooldown. Repeated total outages have an explicit critical
+summary but do not repeat failure emails during that window. If all sources
+fail, no cursor, timestamp or known code is advanced; only health metadata is
+saved. Discord delivery (all destinations failed), state write, local config
+and unexpected programming errors still fail normally without suppression.
+The health-only metadata uses the same existing state Issue; no new notification
+destination, secret, or changes to code history are required.
 Direct web mode needs no new secrets.
 
 ## YAR Discord intake (opt-in)
@@ -223,3 +230,4 @@ Never commit a Discord Webhook URL, Discord Bot Token, GitHub Token, `.env` file
 ## License
 
 MIT License
+
