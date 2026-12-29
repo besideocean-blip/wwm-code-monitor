@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 import unicodedata
 from html.parser import HTMLParser
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -103,38 +103,92 @@ def official_image(value):
         return u.scheme=='https' and u.hostname in {'nie.res.netease.com','r.res.easebar.com','www.yysls.cn','www.wherewindsmeetgame.com'} and not u.username and not u.password and u.port in {None,443}
     except ValueError:return False
 
+def valid_date(value):
+    try:
+        return date.fromisoformat(value).isoformat() if re.fullmatch(r'20\d{2}-\d{2}-\d{2}',value) else ''
+    except ValueError:return ''
+
+def list_publication_date(url,day,year):
+    """Publication comes from date markup; the CN URL supplies only a year hint."""
+    md=re.fullmatch(r'(\d{1,2})[./-](\d{1,2})',clean(day))
+    if not md:return ''
+    m,d=map(int,md.groups())
+    if year:
+        if not re.fullmatch(r'20\d{2}',clean(year)):return ''
+        return valid_date(f'{int(clean(year)):04d}-{m:02d}-{d:02d}')
+    path=re.search(r'/(20\d{2})(\d{2})(\d{2})/',url)
+    if not path:return ''
+    try:hint=date(*map(int,path.groups()))
+    except ValueError:return ''
+    candidates=[]
+    for y in (hint.year-1,hint.year,hint.year+1):
+        try:candidates.append(date(y,m,d))
+        except ValueError:pass
+    nearest=min(candidates,key=lambda value:abs(hint-value),default=None)
+    return nearest.isoformat() if nearest and abs(hint-nearest)<=timedelta(days=60) else ''
+
+def validated_next(base,href,page,total):
+    if not 1<=page<=total<=2000:raise MonitorError('官網頁數資料異常。')
+    if page==total:
+        if href:raise MonitorError('官網末頁仍有下一頁。')
+        return None
+    if not href:raise MonitorError('官網缺少下一頁連結。')
+    candidate=urllib.parse.urljoin(base,href)
+    expected=base+f'index_{page+1}.html'
+    if candidate!=expected:raise MonitorError('官網下一頁連結不符預期頁序。')
+    return candidate
+
 class ListParser(HTMLParser):
     def __init__(self,base=SOURCE):
         self.base=base
-        super().__init__(convert_charrefs=True);self.items=[];self.current=None;self.depth=0;self.last_page=1
+        super().__init__(convert_charrefs=True)
+        self.items=[];self.current=None;self.last_page=None;self.next_url='';self.field=None;self.parts=[]
+        self.day=[];self.year=[];self.totals=set();self.total_active=False
     def handle_starttag(self,tag,attrs):
-        a=dict(attrs)
-        if str(a.get('data-all','')).isdigit():self.last_page=int(a['data-all'])
-        if tag=='a' and 'news' in (a.get('class') or '').split():
+        a=dict(attrs);classes=set((a.get('class') or '').split())
+        if str(a.get('data-all','')).isdigit():self.totals.add(int(a['data-all']))
+        if tag=='b' and a.get('id')=='total':self.total_active=True
+        if tag=='a' and 'next-btn' in classes:
+            if self.next_url:raise MonitorError('官網有多個下一頁連結。')
+            self.next_url=a.get('href') or ''
+        if tag=='a' and 'news' in classes:
+            if self.current is not None:raise MonitorError('官網公告卡片巢狀。')
             try:url=source_url(urllib.parse.urljoin(self.base,a.get('href') or ''))
             except MonitorError:return
-            self.current={'url':url,'title':clean(a.get('title') or ''),'summary':'','image':'','publishedAt':''};self.parts=[]
+            self.current={'url':url,'title':clean(a.get('title') or ''),'summary':'','image':'','publishedAt':''}
+            self.parts=[];self.day=[];self.year=[];self.field=None
         if self.current is not None:
             if tag=='img' and not self.current['image']:self.current['image']=a.get('src') or ''
-            if tag not in VOID:self.depth+=1
+            if tag=='p':
+                if classes&{'date_day','date-day'}:self.field='day'
+                elif classes&{'date_year','date-year'}:self.field='year'
     def handle_data(self,text):
-        if self.current is not None:self.parts.append(text)
+        if self.total_active and text.strip().isdigit():self.totals.add(int(text.strip()))
+        if self.current is not None:
+            self.parts.append(text)
+            if self.field=='day':self.day.append(text)
+            elif self.field=='year':self.year.append(text)
     def handle_endtag(self,tag):
+        if tag=='b':self.total_active=False
         if self.current is None:return
+        if tag=='p':self.field=None
         if tag=='a':
             self.current['summary']=clean(' '.join(self.parts))[:800]
-            date=re.search(r'/(20\d{2})(\d{2})(\d{2})/',self.current['url'])
-            if date:self.current['publishedAt']='-'.join(date.groups())
-            else:
-                date=re.search(r'(\d{2})\.(\d{2})\s+(20\d{2})',self.current['summary'])
-                if date:self.current['publishedAt']=date[3]+'-'+date[1]+'-'+date[2]
-            if self.current['title']:self.items.append(self.current)
-            self.current=None;self.depth=0
-        elif tag not in VOID:self.depth=max(0,self.depth-1)
+            self.current['publishedAt']=list_publication_date(self.current['url'],''.join(self.day),''.join(self.year))
+            if not self.current['title'] or not self.current['publishedAt']:
+                raise MonitorError('公告列表缺少標題或發布日期，保留補查。')
+            self.items.append(self.current);self.current=None;self.field=None
+    def close(self):
+        super().close()
+        if self.current is not None or not self.items or len(self.totals)!=1:
+            raise MonitorError('公告列表或頁數未完整解析。')
+        self.last_page=self.totals.pop()
+        if not 1<=self.last_page<=2000:
+            raise MonitorError('公告頁數超出安全範圍。')
 
 class DetailParser(HTMLParser):
     def __init__(self):
-        super().__init__(convert_charrefs=True);self.stack=[];self.article_depth=None;self.parts=[];self.images=[];self.media=[];self.date='';self.in_date=False;self.found_article=False
+        super().__init__(convert_charrefs=True);self.stack=[];self.article_depth=None;self.parts=[];self.images=[];self.media=[];self.date='';self.date_depth=None;self.date_parts=[];self.found_article=False
     def handle_starttag(self,tag,attrs):
         a=dict(attrs);classes=(a.get('class') or '').split()
         if 'artText' in classes or 'art-text' in classes:
@@ -147,17 +201,23 @@ class DetailParser(HTMLParser):
             video=a.get('data-movieurl') or (a.get('src') if tag in {'video','source'} else '')
             if video and official_video(video):self.media.append({'url':video,'kind':'video','context':clean(''.join(self.parts)[-300:])[-240:]})
             if tag in {'p','br','section','h2','h3'}:self.parts.append('\n')
-        if 'date' in classes:self.in_date=True
+        if not self.article_depth and ('date' in classes or 'artDate' in classes):
+            self.date_depth=len(self.stack);self.date_parts=[]
     def handle_endtag(self,tag):
         if tag in VOID:return
         if self.article_depth and len(self.stack)==self.article_depth:self.article_depth=None
         if self.stack:
             for i in range(len(self.stack)-1,-1,-1):
                 if self.stack[i]==tag:del self.stack[i:];break
-        self.in_date=False
+        if self.date_depth is not None and len(self.stack)<self.date_depth:
+            matches={valid_date(v.replace('/','-')) for v in re.findall(r'20\d{2}[-/]\d{2}[-/]\d{2}',clean(' '.join(self.date_parts)))}
+            matches.discard('')
+            if len(matches)>1 or self.date and matches and self.date not in matches:raise MonitorError('官方內文發布日期不唯一。')
+            if matches:self.date=next(iter(matches))
+            self.date_depth=None
     def handle_data(self,text):
         if self.article_depth and not any(t in {'script','style'} for t in self.stack):self.parts.append(text)
-        if self.in_date and re.search(r'20\d{2}[-/]\d{2}[-/]\d{2}',text):self.date=re.search(r'20\d{2}[-/]\d{2}[-/]\d{2}',text).group(0).replace('/','-')
+        if self.date_depth is not None:self.date_parts.append(text)
     def text(self):return '\n'.join(clean(p) for p in ''.join(self.parts).splitlines() if clean(p))[:100000]
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -205,33 +265,96 @@ def json_request(url,**kwargs):
     except (ValueError,UnicodeError):raise MonitorError('服務未回傳有效 JSON。') from None
 
 OCR_SLOTS=threading.Semaphore(2)
+OCR_VERSION='segments-v2'
+OCR_MAX_PIXELS=140_000_000
+OCR_MAX_DIMENSION=60000
+OCR_SEGMENT_HEIGHT=2400
+OCR_OVERLAP=96
+OCR_MAX_SEGMENTS=32
+OCR_MAX_IMAGES=12
+OCR_IMAGE_BUDGET=180
+OCR_ARTICLE_BUDGET=240
+
+def cache_text(path,text):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    # Unique temporary filename avoids concurrent image cache races.
+    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=path.parent,delete=False) as f:
+        f.write(text);tmp=Path(f.name)
+    tmp.replace(path)
+
+def ocr_one(path,language):
+    result=subprocess.run(['tesseract',str(path),'stdout','-l',language+'+eng','--psm','11'],capture_output=True,timeout=45,check=True,env={**os.environ,'OMP_THREAD_LIMIT':'1'})
+    text=result.stdout.decode('utf-8')[:100000]
+    return re.sub(r'(?<=[\u3400-\u9fff])[^\S\n]+(?=[\u3400-\u9fff])','',text)
+
+def image_ocr_segments(raw,language,cache,deadline=None):
+    """Decode bounded official images and resume by verified image+segment hash."""
+    from PIL import Image
+    from io import BytesIO
+    key=hashlib.sha256(raw+(language+OCR_VERSION).encode()).hexdigest()
+    full=cache/(key+'.txt')
+    if full.exists():return full.read_text(encoding='utf-8')[:100000]
+    started=time.monotonic()
+    try:decoded=Image.open(BytesIO(raw))
+    except Image.DecompressionBombError:raise MonitorError('圖片解碼尺寸超出安全上限。') from None
+    with OCR_SLOTS,decoded as image,tempfile.TemporaryDirectory(prefix='wwm-ocr-') as directory:
+        w,h=image.size
+        if not (0<w<=OCR_MAX_DIMENSION and 0<h<=OCR_MAX_DIMENSION and w*h<=OCR_MAX_PIXELS):
+            raise MonitorError('圖片像素或尺寸超出安全上限。')
+        if getattr(image,'n_frames',1)!=1:raise MonitorError('公告圖片不是單張靜態影像。')
+        if w>10000:raise MonitorError('圖片寬度超出辨識上限。')
+        starts=[0]
+        while starts[-1]+OCR_SEGMENT_HEIGHT<h:starts.append(starts[-1]+OCR_SEGMENT_HEIGHT-OCR_OVERLAP)
+        if len(starts)>OCR_MAX_SEGMENTS:raise MonitorError('圖片分段超出安全上限。')
+        # Avoid wasting OCR time when previous invocations have already
+        # completed segments. Every success is checkpointed independently.
+        texts=[]
+        work=Path(directory)
+        for y in starts:
+            end=min(h,y+OCR_SEGMENT_HEIGHT)
+            segment=cache/(key+'-'+str(y)+'-'+str(end)+'.txt')
+            if segment.exists():text=segment.read_text(encoding='utf-8')[:100000]
+            else:
+                if time.monotonic()-started>=OCR_IMAGE_BUDGET or deadline is not None and time.monotonic()>=deadline:
+                    raise MonitorError('圖片分段辨識尚未完成；已保存分段進度。')
+                path=work/'segment.png'
+                image.crop((0,y,w,end)).convert('RGB').save(path,'PNG')
+                text=ocr_one(path,language)
+                cache_text(segment,text)
+            # Only remove exact repeated boundary lines. No fuzzy merge or
+            # inferred characters; uncertainty is resolved by a person.
+            previous=texts[-1].splitlines() if texts else []
+            current=text.splitlines()
+            overlap=next((n for n in range(min(4,len(previous),len(current)),0,-1) if previous[-n:]==current[:n]),0)
+            texts.append('\n'.join(current[overlap:]))
+        text='\n'.join(texts)[:100000]
+        if not text.strip():raise MonitorError('圖片已讀取但未取得可辨識文字。')
+        cache_text(full,text)
+    return text
 
 def image_article_text(images,language='chi_tra',*,strict=False):
-    """Read image-only official announcements locally; no external AI or secrets."""
+    """No external AI. Return only complete OCR; checkpoint partial images."""
     if not images:return ''
     if not shutil.which('tesseract'):
         if strict:raise MonitorError('圖片辨識工具不可用。')
         return ''
-    texts=[]
-    for url in list(dict.fromkeys(images))[:2]:
-        if not official_image(url):continue
+    urls=list(dict.fromkeys(images))
+    if len(urls)>OCR_MAX_IMAGES:
+        if strict:raise MonitorError('公告圖片數超出辨識上限；保留人工核對。')
+        urls=urls[:OCR_MAX_IMAGES]
+    texts=[];deadline=time.monotonic()+OCR_ARTICLE_BUDGET
+    for url in urls:
+        if not official_image(url):
+            if strict:raise MonitorError('公告圖片來源無法確認。')
+            continue
         try:
+            if time.monotonic()>=deadline:raise MonitorError('公告圖片辨識尚未完成；已保留分段進度。')
             raw=request(url,max_bytes=32*1024*1024)
             cache=Path(os.environ.get('OCR_CACHE_DIR','/tmp/wwm-announcement-ocr'))
             cache.mkdir(parents=True,exist_ok=True)
-            cached=cache/(hashlib.sha256(raw+language.encode()).hexdigest()+'.txt')
-            if cached.exists():
-                texts.append(cached.read_text(encoding='utf-8')[:100000]);continue
-            with OCR_SLOTS,tempfile.TemporaryDirectory(prefix='wwm-ocr-') as directory:
-                source=Path(directory)/'source';source.write_bytes(raw)
-                result=subprocess.run(['tesseract',str(source),'stdout','-l',language+'+eng','--psm','11'],capture_output=True,timeout=60,check=True,env={**os.environ,'OMP_THREAD_LIMIT':'1'})
-                text=result.stdout.decode('utf-8')[:100000]
-                # OCR inserts spaces between Chinese glyphs; keep meaningful line breaks.
-                text=re.sub(r'(?<=[\u3400-\u9fff])[^\S\n]+(?=[\u3400-\u9fff])','',text)
-                texts.append(text)
-                if text.strip():cached.write_text(text,encoding='utf-8')
-        except (MonitorError,OSError,subprocess.SubprocessError,UnicodeError) as error:
-            reason='辨識逾時' if isinstance(error,subprocess.TimeoutExpired) else '圖片超過讀取上限' if '超出大小限制' in str(error) else '圖片下載或辨識失敗'
+            texts.append(image_ocr_segments(raw,language,cache,deadline))
+        except (MonitorError,OSError,ValueError,ImportError,subprocess.SubprocessError,UnicodeError) as error:
+            reason='辨識逾時' if isinstance(error,subprocess.TimeoutExpired) else str(error) if isinstance(error,MonitorError) else '圖片下載或辨識失敗（'+type(error).__name__+'）'
             print('::warning::'+reason+'，保留來源等待下次補查。',file=sys.stderr)
             if strict:raise MonitorError(reason+'；未使用不完整的圖文資料。') from None
     return '\n'.join(texts)[:100000]
@@ -255,14 +378,14 @@ def read_recovery_state(path):
     if not path.exists():return [],False
     try:
         data=json.loads(path.read_text(encoding='utf-8'))
-        if data['version']!=1 or not isinstance(data['retryFull'],bool) or not isinstance(data['pending'],list):raise ValueError()
+        if data['version'] not in (1,2) or not isinstance(data['retryFull'],bool) or not isinstance(data['pending'],list):raise ValueError()
         pending=[]
         for item in data['pending']:
             if not isinstance(item,dict) or any(not isinstance(item.get(k),str) for k in ('url','title','summary','image','publishedAt')):raise ValueError()
             url=source_url(item['url'])
             if not item['title'] or not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',item['publishedAt']):raise ValueError()
             pending.append({**{k:item[k] for k in ('title','summary','image','publishedAt')},'url':url})
-        return pending,data['retryFull']
+        return pending,data['retryFull'] or data['version']==1
     except (OSError,ValueError,KeyError,TypeError,MonitorError):
         print('::warning::補查紀錄無法讀取，改為完整補查近 90 天。',file=sys.stderr)
         return [],True
@@ -271,7 +394,7 @@ def write_recovery_state(path,pending,retry_full):
     """Atomically checkpoint candidates before any website writes."""
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_suffix('.tmp')
-    temp.write_text(json.dumps({'version':1,'pending':pending,'retryFull':retry_full},ensure_ascii=False),encoding='utf-8')
+    temp.write_text(json.dumps({'version':2,'pending':pending,'retryFull':retry_full},ensure_ascii=False),encoding='utf-8')
     temp.replace(path)
 
 def collect(pages=None,now=None,pending=None):
@@ -282,22 +405,33 @@ def collect(pages=None,now=None,pending=None):
         print('::warning::部分待補查來源已超出既有 90 天收集範圍。',file=sys.stderr)
     list_failures=successful_pages=0
     for base in [SOURCE,'https://www.wherewindsmeetgame.com/hmt/news/']:
+        url=base;expected_total=None;visited=set();older_pages=0;seen_source={}
         for page in range(1,(pages or 100)+1):
-            url=base if page==1 else base+f'index_{page}.html'
             try:
+                if url in visited:raise MonitorError('官網分頁循環。')
                 parser=ListParser(base);parser.feed(request(url).decode('utf-8'));parser.close()
-                if not parser.items:raise MonitorError('公告列表未解析出項目，可能版型改變。')
-                if any(not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',item['publishedAt']) for item in parser.items):
-                    raise MonitorError('公告列表日期未解析。')
+                if expected_total is not None and parser.last_page!=expected_total:raise MonitorError('官網頁數在補查中變動。')
+                expected_total=parser.last_page
+                next_url=validated_next(base,parser.next_url,page,expected_total)
+                for item in parser.items:
+                    if not valid_date(item['publishedAt']) or item['publishedAt']>today_iso:raise MonitorError('公告發布日期未解析或在未來。')
+                    previous=seen_source.get(item['url'])
+                    if previous is not None and previous!=item['publishedAt']:
+                        raise MonitorError('相同公告在不同頁的發布日期衝突。')
+                if page>1 and all(item['url'] in seen_source for item in parser.items):
+                    raise MonitorError('官網分頁重複回傳前頁內容。')
             except (MonitorError,OSError,UnicodeError) as error:
                 list_failures+=1
                 print(f'::warning::公告列表暫時無法讀取：{base} 第 {page} 頁（{type(error).__name__}）；下一次完整補查。',file=sys.stderr)
                 break
-            successful_pages+=1
+            visited.add(url);successful_pages+=1
             for item in parser.items:
+                seen_source[item['url']]=item['publishedAt']
                 if cutoff<=item['publishedAt']<=today_iso:items[item['url']]=item
             print('公告翻頁：'+base+' 第 '+str(page)+' 頁',file=sys.stderr)
-            if all(i['publishedAt']<cutoff for i in parser.items) or page>=parser.last_page:break
+            older_pages=older_pages+1 if all(i['publishedAt']<cutoff for i in parser.items) else 0
+            if not next_url or older_pages>=2:break
+            url=next_url
         else:
             if pages is None:
                 list_failures+=1
@@ -736,13 +870,21 @@ def maintenance(token):
 def mainland_history_page(page):
     """Read one official archive page without applying the normal 90-day filter."""
     wanted=SOURCE if page==1 else SOURCE+f'index_{page}.html'
-    parser=ListParser(SOURCE);parser.feed(request(wanted,max_bytes=2_000_000).decode('utf-8'))
+    parser=ListParser(SOURCE);parser.feed(request(wanted,max_bytes=2_000_000).decode('utf-8'));parser.close()
+    validated_next(SOURCE,parser.next_url,page,parser.last_page)
     if not parser.items or parser.last_page<page or parser.last_page>2000:
         raise MonitorError(f'陸服歷史公告第 {page} 頁索引不完整，已保留進度。')
     incomplete=False
     def detail(item):
+        fingerprint=hashlib.sha256(json.dumps([item['url'],item['title'],item['publishedAt'],OCR_VERSION],ensure_ascii=False).encode()).hexdigest()
+        cache=Path(os.environ.get('OCR_CACHE_DIR','/tmp/wwm-announcement-ocr'))/'history-v2'/(fingerprint+'.json')
         try:
-            detail=DetailParser();detail.feed(request(item['url'],max_bytes=2_000_000).decode('utf-8'))
+            if cache.is_file() and time.time()-cache.stat().st_mtime<172800:
+                stored=json.loads(cache.read_text(encoding='utf-8'))
+                if stored.get('url')==item['url'] and valid_date(stored.get('date','')):return stored,False
+        except (OSError,ValueError,TypeError):pass
+        try:
+            detail=DetailParser();detail.feed(request(item['url'],max_bytes=2_000_000).decode('utf-8'));detail.close()
             title=item['title'];text=detail.text()
             summary=item['summary']
             # OCR is evidence for review, never for deciding a same-product merge.
@@ -752,9 +894,11 @@ def mainland_history_page(page):
             if not detail.found_article or not text and not detail.images:
                 return None,True
             date=detail.date or item['publishedAt']
-            if not re.fullmatch(r'20\d{2}-\d{2}-\d{2}',date):return None,True
-            return {'url':item['url'],'title':title[:250],'date':date,'text':text[:28000],
-                    'ocr':image_text[:12000],'images':list(dict.fromkeys(detail.images))[:30]},False
+            if not valid_date(date):return None,True
+            record={'url':item['url'],'title':title[:250],'date':date,'text':text[:28000],
+                    'ocr':image_text[:12000],'images':list(dict.fromkeys(detail.images))[:30]}
+            cache_text(cache,json.dumps(record,ensure_ascii=False))
+            return record,False
         except (MonitorError,OSError,ValueError):
             return None,True
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -808,7 +952,7 @@ def main():
             raise MonitorError('公告來源全部暫時無法核對；已保留補查紀錄。'+coverage)
         token=oidc_token();data={'added':0,'draftsCreated':0,'autoPublished':0}
         for start in range(0,max(1,len(articles)),5):
-            batch=json_request(SITE+'/api/products/ingest',method='POST',body={'articles':articles[start:start+5],'runId':os.environ.get('GITHUB_RUN_ID','')},headers={'Authorization':'Bearer '+token})
+            batch=json_request(SITE+'/api/products/ingest',method='POST',body={'articles':articles[start:start+5],'runId':os.environ.get('GITHUB_RUN_ID',''),'historicalBackfill':full},headers={'Authorization':'Bearer '+token})
             for key in data:data[key]+=batch.get(key,0)
         write_recovery_state(path,result.pending,result.retry_full)
         if partial:print('::warning::本次部分完成；'+coverage+' 已保留補查紀錄，下一次執行自動續查。',file=sys.stderr)
@@ -826,7 +970,7 @@ def main():
         summary=os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:
             status='⚠️ 部分完成，待補查' if partial else '✅ 掃描完成'
-            with open(summary,'a',encoding='utf-8') as f:f.write('## 兩服商品前瞻\n\n'+status+'\n\n'+message+'\n\n'+coverage+'\n\n新商品會自動加入圖鑑並推播；資料標示自動整理，管理者可後續修正。\n')
+            with open(summary,'a',encoding='utf-8') as f:f.write('## 兩服商品前瞻\n\n'+status+'\n\n'+message+'\n\n'+coverage+'\n\n公告及候選依網站驗證、站主審核規則整理；僅既有合格通知佇列會推播。歷史補查不新建推播。\n')
         return 0
     except MonitorError as e:
         print('ERROR: '+str(e),file=sys.stderr);return 1

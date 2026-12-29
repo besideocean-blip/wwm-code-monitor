@@ -6,6 +6,7 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 from io import BytesIO
+from PIL import Image
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -24,8 +25,14 @@ def item(url, title='商城外觀上架'):
     return dict(url=url, title=title, summary='12.17 2026', image='', publishedAt='2026-12-17')
 
 
-def listing(url, title='商城外觀上架', pages=1):
-    return f'<div data-all="{pages}"><a class="news" href="{url}" title="{title}">12.17 2026</a></div>'.encode()
+def listing(url, title='商城外觀上架', pages=1, page=1, day='12.17', year='2026', extra='', next_href=None):
+    base=CN if url.startswith(CN) else HMT
+    if next_href is None and page<pages:next_href=base+f'index_{page+1}.html'
+    next_tag=f'<a class="next next-btn" href="{next_href}"></a>' if next_href else ''
+    return f'<div data-all="{pages}"><a class="news" href="{url}" title="{title}"><p class="date_day">{day}</p><p class="date_year">{year}</p></a>{extra}{next_tag}</div>'.encode()
+
+def small_png(width=32,height=32):
+    raw=BytesIO();Image.new('RGB',(width,height),'white').save(raw,format='PNG');return raw.getvalue()
 
 
 def detail(text='商城外觀上架'):
@@ -252,6 +259,17 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(scanner.read_recovery_state(path),([],False))
 
 
+    def test_full_ingestion_marked_historical_and_latest_stays_regular(self):
+        for scope,flag in [('full',True),('latest',False)]:
+            with tempfile.TemporaryDirectory() as d,patch.object(scanner,'state_path',return_value=Path(d)/'state.json'),patch.object(scanner,'collect',return_value=scanner.CollectionResult([item(A)],[item(A)],[],False,0,0,1,1)),patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',return_value={}) as request,patch.object(scanner,'maintenance'),patch.object(scanner,'deliver',return_value=0),patch.object(scanner,'run_mainland_history',return_value=(0,0)),patch('sys.argv',['scan','--scope',scope]):
+                self.assertEqual(scanner.main(),0)
+                self.assertEqual(request.call_args.kwargs['body']['historicalBackfill'],flag)
+    def test_legacy_checkpoint_migrates_without_losing_pending_and_refetches_lists(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'state.json'
+            p.write_text(json.dumps({'version':1,'pending':[item(A)],'retryFull':False}),encoding='utf-8')
+            self.assertEqual(scanner.read_recovery_state(p),([item(A)],True))
+
 class ProductTagTest(unittest.TestCase):
     def test_youguang_resolves_to_the_forum_specific_tag(self):
         tags = scanner.forum_tag_config()['1573175558924140596']
@@ -261,5 +279,96 @@ class ProductTagTest(unittest.TestCase):
         self.assertEqual(scanner.product_tag_ids({'product': {'category': '游光'}}, {}), [])
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+
+
+
+class DateAndPagingTest(unittest.TestCase):
+    def parse(self,html,base=CN):
+        parser=scanner.ListParser(base);parser.feed(html.decode());parser.close();return parser
+
+    def test_cn_list_date_beats_path_and_headline(self):
+        url=CN+'official/20261220/a.html'
+        html=listing(url,'12月25日套裝上架',day='12/14',year='')
+        self.assertEqual(self.parse(html).items[0]['publishedAt'],'2026-12-14')
+        # Nearest year across December/January boundary, not URL month/day.
+        self.assertEqual(scanner.list_publication_date(CN+'official/20270102/b.html','12/31',''),'2026-12-31')
+        self.assertEqual(scanner.list_publication_date(url,'02/30',''),'')
+    def test_day_must_come_from_date_markup(self):
+        html=b'<div data-all="1"><a class="news" href="https://www.yysls.cn/news/official/20261220/a.html" title="12.20 2026">12.20 2026</a></div>'
+        with self.assertRaises(scanner.MonitorError):self.parse(html)
+    def test_nested_detail_date_beats_title_without_body_override(self):
+        parser=scanner.DetailParser();parser.feed('<div class="date artDate"><span class="txt">2026-12-14</span></div><div class="artText"><p class="date">2026-12-25</p></div>');parser.close()
+        self.assertEqual(parser.date,'2026-12-14')
+    def test_bad_pagination_rejected(self):
+        for bad in ('https://evil.test/news/index_2.html',CN+'index_4.html',CN+'index_1.html',''):
+            with self.subTest(bad=bad):
+                with self.assertRaises(scanner.MonitorError):scanner.validated_next(CN,bad,1,2)
+        self.assertIsNone(scanner.validated_next(CN,'',2,2))
+        with self.assertRaises(scanner.MonitorError):scanner.validated_next(CN,CN+'index_3.html',2,2)
+    def test_first_old_page_does_not_stop_before_later_current_card(self):
+        old=CN+'official/20260901/old.html';new=CN+'official/20261217/new.html'
+        replies={CN:listing(old,pages=3,day='09/01'),CN+'index_2.html':listing(new,pages=3,page=2,day='12/17'),CN+'index_3.html':listing(old,pages=3,page=3,day='09/01'),HMT:listing(B),new:detail(),B:detail()}
+        with patch.object(scanner,'request',side_effect=lambda url,**kw:replies[url]):
+            result=scanner.collect(now=NOW)
+        self.assertIn(new,{i['url'] for i in result.articles})
+        self.assertTrue(result.retry_full) # last page repeated an earlier page
+    def test_truncated_next_retains_prior_page_and_retries(self):
+        replies={CN:listing(A,pages=2),CN+'index_2.html':listing(OLD,pages=3,page=2),HMT:listing(B),A:detail(),B:detail()}
+        with patch.object(scanner,'request',side_effect=lambda url,**kw:replies[url]):
+            result=scanner.collect(now=NOW)
+        self.assertTrue(result.retry_full);self.assertEqual({i['url'] for i in result.articles},{A,B})
+
+class SegmentedOcrTest(unittest.TestCase):
+    def test_segmented_actual_png_checkpoint_resume_and_dedup(self):
+        raw=small_png(16,105)
+        with tempfile.TemporaryDirectory() as d, patch.object(scanner,'OCR_SEGMENT_HEIGHT',40),patch.object(scanner,'OCR_OVERLAP',5),patch.object(scanner,'ocr_one',side_effect=['first\nboundary',scanner.MonitorError('retry later')]) as ocr:
+            with self.assertRaises(scanner.MonitorError):scanner.image_ocr_segments(raw,'chi_sim',Path(d))
+            self.assertEqual(ocr.call_count,2)
+            # First segment is cached; retries resume failed and remaining parts.
+            ocr.side_effect=['boundary\nsecond','third'];ocr.reset_mock()
+            self.assertEqual(scanner.image_ocr_segments(raw,'chi_sim',Path(d)),'first\nboundary\nsecond\nthird')
+            self.assertEqual(ocr.call_count,2)
+            ocr.reset_mock();self.assertEqual(scanner.image_ocr_segments(raw,'chi_sim',Path(d)),'first\nboundary\nsecond\nthird');ocr.assert_not_called()
+    def test_tall_image_checked_before_ocr(self):
+        raw=small_png(16,100)
+        with tempfile.TemporaryDirectory() as d,patch.object(scanner,'OCR_MAX_PIXELS',1000),patch.object(scanner,'ocr_one') as ocr:
+            with self.assertRaises(scanner.MonitorError):scanner.image_ocr_segments(raw,'chi_tra',Path(d))
+            ocr.assert_not_called()
+    def test_strict_partial_does_not_return_uncertain_text(self):
+        urls=[IMAGE,IMAGE.replace('.png','2.png')]
+        with tempfile.TemporaryDirectory() as d,patch.dict(scanner.os.environ,{'OCR_CACHE_DIR':d}),patch.object(scanner.shutil,'which',return_value='/usr/bin/tesseract'),patch.object(scanner,'request',return_value=b'dummy'),patch.object(scanner,'image_ocr_segments',side_effect=['完整字',scanner.MonitorError('failed')]):
+            with self.assertRaises(scanner.MonitorError):scanner.image_article_text(urls,'chi_sim',strict=True)
+    def test_historical_completed_documents_cached_for_retry(self):
+        html=listing(A,day='12.17')
+        replies={CN:html,A:detail()}
+        with tempfile.TemporaryDirectory() as d,patch.dict(scanner.os.environ,{'OCR_CACHE_DIR':d}),patch.object(scanner,'request',side_effect=lambda url,**kw:replies[url]) as req:
+            first=scanner.mainland_history_page(1)
+            second=scanner.mainland_history_page(1)
+            self.assertEqual(first,second)
+            self.assertEqual([c.args[0] for c in req.call_args_list],[CN,A,CN])
+
+
+class WorkflowSafetyTest(unittest.TestCase):
+    def test_push_only_preview_latest_no_retry_cache_and_existing_schedule_kept(self):
+        root=Path(scanner.__file__).parent
+        path=root/'.github/workflows/scan-cn-shopping.yml'
+        if not path.is_file():path=root/'scan-cn-shopping.yml'
+        workflow=path.read_text(encoding='utf-8')
+        self.assertIn("github.event_name == 'push' && 'preview' || inputs.mode || 'scan'",workflow)
+        self.assertIn("github.event_name == 'push' && 'latest' || (github.event_name == 'schedule' && github.event.schedule == '7 21 * * *') && 'full' || inputs.scope || 'latest'",workflow)
+        self.assertIn("github.event_name != 'push' && inputs.mode != 'preview'",workflow)
+        self.assertIn("8,23,38,53 * * * *",workflow)
+        self.assertIn("7 21 * * *",workflow)
+        self.assertIn("Restore announcement OCR checkpoint",workflow)
+        self.assertIn("Save announcement OCR checkpoint even when scan fails",workflow)
+        self.assertIn("always() && github.event_name != 'push' && inputs.mode != 'preview' && steps.collect.outcome != 'skipped' && hashFiles('.cache/announcement-ocr/**/*') != ''",workflow)
+        self.assertIn("announcement-ocr-v1-"+"${{ github.run_id }}"+"-"+"${{ github.run_attempt }}",workflow)
+        self.assertIn("restore-keys: announcement-ocr-v1-",workflow)
+    def test_preview_does_not_touch_site_or_delivery_operations(self):
+        data=scanner.CollectionResult([item(A)],[item(A)],[],False,0,0,1,1)
+        with patch.object(scanner,'collect',return_value=data),patch.object(scanner,'oidc_token') as oidc,patch.object(scanner,'json_request') as http,patch.object(scanner,'deliver') as send,patch.object(scanner,'write_recovery_state') as cache,patch('sys.argv',['scan','--mode','preview','--scope','latest']):
+            self.assertEqual(scanner.main(),0)
+            oidc.assert_not_called();http.assert_not_called();send.assert_not_called();cache.assert_not_called()
+
+if __name__=='__main__':unittest.main()
