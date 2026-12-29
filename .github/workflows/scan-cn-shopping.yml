@@ -50,7 +50,8 @@ jobs:
       - name: Test shopping monitor recovery
         run: python -m unittest discover -s test -p test_cn_shopping.py
       - name: Restore announcement OCR checkpoint
-        if: github.event_name != 'push' && inputs.mode != 'preview'
+        # The job is restricted to the default branch. Preview can reuse and
+        # save public OCR text only; it cannot access production retry state.
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .cache/announcement-ocr
@@ -63,8 +64,17 @@ jobs:
           path: .cache/shopping-retry
           key: shopping-retry-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: shopping-retry-v1-
+      - name: Restore source health checkpoint
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .cache/shopping-health
+          key: shopping-health-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: shopping-health-v1-
       - name: Install official-announcement image reader
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-tra tesseract-ocr-chi-sim
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-tra tesseract-ocr-chi-sim
+          LANGS="$(tesseract --list-langs)"
+          for lang in eng chi_tra chi_sim; do grep -qx "$lang" <<< "$LANGS" || exit 1; done
       - name: Collect CN shopping and deliver approved notices
         id: collect
         env:
@@ -75,6 +85,7 @@ jobs:
           PYTHONUNBUFFERED: '1'
           OCR_CACHE_DIR: .cache/announcement-ocr
           SHOPPING_RETRY_FILE: .cache/shopping-retry/state.json
+          SHOPPING_HEALTH_DIR: .cache/shopping-health
         run: python scan_cn_shopping.py --mode "$MODE" --scope "$SCAN_SCOPE"
       - name: Save shopping retry checkpoint even when scan fails
         if: always() && github.event_name != 'push' && inputs.mode != 'preview' && steps.collect.outcome != 'skipped' && hashFiles('.cache/shopping-retry/state.json') != ''
@@ -83,8 +94,14 @@ jobs:
           path: .cache/shopping-retry
           key: shopping-retry-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save announcement OCR checkpoint even when scan fails
-        if: always() && github.event_name != 'push' && inputs.mode != 'preview' && steps.collect.outcome != 'skipped' && hashFiles('.cache/announcement-ocr/**/*') != ''
+        if: always() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') && hashFiles('.cache/announcement-ocr/**/*') != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .cache/announcement-ocr
           key: announcement-ocr-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save source health checkpoint even when scan fails
+        if: always() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') && hashFiles('.cache/shopping-health/*.json') != ''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .cache/shopping-health
+          key: shopping-health-v1-${{ github.run_id }}-${{ github.run_attempt }}
