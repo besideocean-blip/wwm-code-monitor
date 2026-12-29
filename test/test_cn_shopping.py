@@ -1,11 +1,14 @@
 """Shopping monitor regression tests; no production network or credentials."""
 import http.client
 import json
+import shutil
 import tempfile
 import unittest
 import urllib.error
 from datetime import datetime, timezone
 from io import BytesIO
+from io import StringIO
+from contextlib import redirect_stderr
 from PIL import Image
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -234,7 +237,7 @@ class CheckpointTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'state.json'
             data = scanner.CollectionResult([item(B)], [item(A),item(B)], [item(A)], True, 1,1,1,1)
-            with patch.object(scanner, 'state_path', return_value=path), patch.object(scanner, 'collect', return_value=data), patch.object(scanner, 'oidc_token', return_value='fake'), patch.object(scanner, 'json_request', return_value={}), patch.object(scanner, 'maintenance'), patch.object(scanner, 'deliver', return_value=0) as deliver, patch.object(scanner, 'run_mainland_history', return_value=(0,0)), patch('sys.argv', ['scan']):
+            with patch.object(scanner, 'state_path', return_value=path), patch.object(scanner, 'collect', return_value=data), patch.object(scanner, 'oidc_token', return_value='fake'), patch.object(scanner, 'json_request', return_value={}), patch.object(scanner, 'maintenance'), patch.object(scanner, 'deliver', return_value=0) as deliver, patch.object(scanner, 'run_mainland_history', return_value=(0,0,False)), patch('sys.argv', ['scan']):
                 self.assertEqual(scanner.main(),0)
                 deliver.assert_called_once_with('fake')
             self.assertEqual(scanner.read_recovery_state(path), ([item(A)],True))
@@ -253,7 +256,7 @@ class CheckpointTest(unittest.TestCase):
             path = Path(d) / 'state.json'
             scanner.write_recovery_state(path,[item(A)],True)
             data = scanner.CollectionResult([],[],[],False,0,0,1,0)
-            with patch.object(scanner,'state_path',return_value=path),patch.object(scanner,'collect',return_value=data) as collect,patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',return_value={}),patch.object(scanner,'maintenance'),patch.object(scanner,'deliver',return_value=0),patch.object(scanner,'run_mainland_history',return_value=(0,0)),patch('sys.argv',['scan','--scope','latest']):
+            with patch.object(scanner,'state_path',return_value=path),patch.object(scanner,'collect',return_value=data) as collect,patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',return_value={}),patch.object(scanner,'maintenance'),patch.object(scanner,'deliver',return_value=0),patch.object(scanner,'run_mainland_history',return_value=(0,0,False)),patch('sys.argv',['scan','--scope','latest']):
                 self.assertEqual(scanner.main(),0)
                 collect.assert_called_once_with(pages=None,pending=[item(A)])
             self.assertEqual(scanner.read_recovery_state(path),([],False))
@@ -261,7 +264,7 @@ class CheckpointTest(unittest.TestCase):
 
     def test_full_ingestion_marked_historical_and_latest_stays_regular(self):
         for scope,flag in [('full',True),('latest',False)]:
-            with tempfile.TemporaryDirectory() as d,patch.object(scanner,'state_path',return_value=Path(d)/'state.json'),patch.object(scanner,'collect',return_value=scanner.CollectionResult([item(A)],[item(A)],[],False,0,0,1,1)),patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',return_value={}) as request,patch.object(scanner,'maintenance'),patch.object(scanner,'deliver',return_value=0),patch.object(scanner,'run_mainland_history',return_value=(0,0)),patch('sys.argv',['scan','--scope',scope]):
+            with tempfile.TemporaryDirectory() as d,patch.object(scanner,'state_path',return_value=Path(d)/'state.json'),patch.object(scanner,'collect',return_value=scanner.CollectionResult([item(A)],[item(A)],[],False,0,0,1,1)),patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',return_value={}) as request,patch.object(scanner,'maintenance'),patch.object(scanner,'deliver',return_value=0),patch.object(scanner,'run_mainland_history',return_value=(0,0,False)),patch('sys.argv',['scan','--scope',scope]):
                 self.assertEqual(scanner.main(),0)
                 self.assertEqual(request.call_args.kwargs['body']['historicalBackfill'],flag)
     def test_legacy_checkpoint_migrates_without_losing_pending_and_refetches_lists(self):
@@ -330,6 +333,18 @@ class SegmentedOcrTest(unittest.TestCase):
             self.assertEqual(scanner.image_ocr_segments(raw,'chi_sim',Path(d)),'first\nboundary\nsecond\nthird')
             self.assertEqual(ocr.call_count,2)
             ocr.reset_mock();self.assertEqual(scanner.image_ocr_segments(raw,'chi_sim',Path(d)),'first\nboundary\nsecond\nthird');ocr.assert_not_called()
+    def test_ocr_checkpoint_resumes_on_new_runner_and_changed_image_is_not_reused(self):
+        raw=small_png(16,105)
+        with tempfile.TemporaryDirectory() as d,patch.object(scanner,'OCR_SEGMENT_HEIGHT',40),patch.object(scanner,'OCR_OVERLAP',5),patch.object(scanner,'ocr_one',side_effect=['first',scanner.MonitorError('pending')]) as ocr:
+            first=Path(d)/'first-run';restored=Path(d)/'second-run'
+            with self.assertRaises(scanner.MonitorError):scanner.image_ocr_segments(raw,'chi_sim',first)
+            shutil.copytree(first,restored)
+            ocr.reset_mock();ocr.side_effect=['second','third']
+            self.assertEqual(scanner.image_ocr_segments(raw,'chi_sim',restored),'first\nsecond\nthird')
+            self.assertEqual(ocr.call_count,2)
+            ocr.reset_mock();ocr.side_effect=['changed','second','third']
+            self.assertEqual(scanner.image_ocr_segments(small_png(17,105),'chi_sim',restored),'changed\nsecond\nthird')
+            self.assertEqual(ocr.call_count,3)
     def test_tall_image_checked_before_ocr(self):
         raw=small_png(16,100)
         with tempfile.TemporaryDirectory() as d,patch.object(scanner,'OCR_MAX_PIXELS',1000),patch.object(scanner,'ocr_one') as ocr:
@@ -350,7 +365,7 @@ class SegmentedOcrTest(unittest.TestCase):
 
 
 class WorkflowSafetyTest(unittest.TestCase):
-    def test_push_only_preview_latest_no_retry_cache_and_existing_schedule_kept(self):
+    def test_push_preview_reuses_public_ocr_only_and_existing_schedule_kept(self):
         root=Path(scanner.__file__).parent
         path=root/'.github/workflows/scan-cn-shopping.yml'
         if not path.is_file():path=root/'scan-cn-shopping.yml'
@@ -362,13 +377,70 @@ class WorkflowSafetyTest(unittest.TestCase):
         self.assertIn("7 21 * * *",workflow)
         self.assertIn("Restore announcement OCR checkpoint",workflow)
         self.assertIn("Save announcement OCR checkpoint even when scan fails",workflow)
-        self.assertIn("always() && github.event_name != 'push' && inputs.mode != 'preview' && steps.collect.outcome != 'skipped' && hashFiles('.cache/announcement-ocr/**/*') != ''",workflow)
+        ocr_restore=workflow.split('name: Restore announcement OCR checkpoint',1)[1].split('- name:',1)[0]
+        ocr_save=workflow.split('name: Save announcement OCR checkpoint',1)[1].split('- name:',1)[0]
+        retry_restore=workflow.split('name: Restore shopping retry checkpoint',1)[1].split('- name:',1)[0]
+        retry_save=workflow.split('name: Save shopping retry checkpoint',1)[1].split('- name:',1)[0]
+        self.assertNotIn("inputs.mode != 'preview'",ocr_restore)
+        self.assertNotIn("inputs.mode != 'preview'",ocr_save)
+        self.assertIn("steps.collect.outcome == 'failure'",ocr_save)
+        self.assertIn("inputs.mode != 'preview'",retry_restore)
+        self.assertIn("inputs.mode != 'preview'",retry_save)
+        self.assertIn('Restore source health checkpoint',workflow)
+        self.assertIn('Save source health checkpoint even when scan fails',workflow)
         self.assertIn("announcement-ocr-v1-"+"${{ github.run_id }}"+"-"+"${{ github.run_attempt }}",workflow)
         self.assertIn("restore-keys: announcement-ocr-v1-",workflow)
     def test_preview_does_not_touch_site_or_delivery_operations(self):
         data=scanner.CollectionResult([item(A)],[item(A)],[],False,0,0,1,1)
-        with patch.object(scanner,'collect',return_value=data),patch.object(scanner,'oidc_token') as oidc,patch.object(scanner,'json_request') as http,patch.object(scanner,'deliver') as send,patch.object(scanner,'write_recovery_state') as cache,patch('sys.argv',['scan','--mode','preview','--scope','latest']):
+        with tempfile.TemporaryDirectory() as d,patch.dict(scanner.os.environ,{'SHOPPING_HEALTH_DIR':d}),patch.object(scanner,'collect',return_value=data),patch.object(scanner,'oidc_token') as oidc,patch.object(scanner,'json_request') as http,patch.object(scanner,'deliver') as send,patch.object(scanner,'write_recovery_state') as cache,patch('sys.argv',['scan','--mode','preview','--scope','latest']):
             self.assertEqual(scanner.main(),0)
             oidc.assert_not_called();http.assert_not_called();send.assert_not_called();cache.assert_not_called()
+
+class HealthAndSummaryTest(unittest.TestCase):
+    def test_health_six_hour_reminders_and_recovery_reset_across_runs(self):
+        with tempfile.TemporaryDirectory() as d,redirect_stderr(StringIO()) as log:
+            path=Path(d)/'health.json'
+            record=scanner.record_health
+            self.assertTrue(record(path,'source','outage','來源中斷',now=10))
+            self.assertFalse(record(path,'source','outage','來源中斷',now=11))
+            self.assertFalse(record(path,'source','outage','來源中斷',now=21609))
+            self.assertTrue(record(path,'source','outage','來源中斷',now=21610))
+            self.assertFalse(record(path,'source',None,now=21611))
+            self.assertTrue(record(path,'source','outage','新事件',now=21612))
+            self.assertEqual(log.getvalue().count('::error::'),3)
+            self.assertEqual(log.getvalue().count('已恢復'),1)
+    def test_preview_partial_is_not_failure_and_is_read_only(self):
+        data=scanner.CollectionResult([item(B)],[item(A),item(B)],[item(A)],False,0,1,2,1)
+        with tempfile.TemporaryDirectory() as d,patch.dict(scanner.os.environ,{'SHOPPING_HEALTH_DIR':d,'GITHUB_STEP_SUMMARY':str(Path(d)/'summary')}),patch.object(scanner,'collect',return_value=data),patch.object(scanner,'oidc_token') as token,patch.object(scanner,'json_request') as http,patch.object(scanner,'deliver') as send,patch.object(scanner,'write_recovery_state') as write,patch('sys.argv',['scan','--mode','preview']),redirect_stderr(StringIO()) as log:
+            self.assertEqual(scanner.main(),0)
+            self.assertEqual(scanner.main(),0)
+            self.assertEqual(log.getvalue().count('::warning::本次部分完成'),1)
+            self.assertIn('預覽部分完成', (Path(d)/'summary').read_text())
+            self.assertTrue((Path(d)/'preview.json').exists())
+            self.assertFalse((Path(d)/'scan.json').exists())
+            token.assert_not_called();http.assert_not_called();send.assert_not_called();write.assert_not_called()
+    def test_total_outage_repeated_is_throttled_but_does_not_ingest(self):
+        data=scanner.CollectionResult([], [item(A)], [item(A)], True,2,1,0,0)
+        with tempfile.TemporaryDirectory() as d,patch.dict(scanner.os.environ,{'SHOPPING_HEALTH_DIR':d,'GITHUB_STEP_SUMMARY':str(Path(d)/'summary')}),patch.object(scanner,'state_path',return_value=Path(d)/'state.json'),patch.object(scanner,'collect',return_value=data),patch.object(scanner,'oidc_token') as token,patch.object(scanner,'json_request') as http,patch('sys.argv',['scan']):
+            self.assertEqual(scanner.main(),1)
+            self.assertEqual(scanner.main(),0)
+            token.assert_not_called();http.assert_not_called()
+            self.assertEqual(scanner.read_recovery_state(Path(d)/'state.json'),([item(A)],True))
+            summary=(Path(d)/'summary').read_text()
+            self.assertIn('相同故障提醒已限頻',summary)
+            self.assertNotIn('✅ 掃描完成',summary)
+    def test_hard_failure_is_never_throttled(self):
+        data=scanner.CollectionResult([item(A)],[item(A)],[],False,0,0,2,1)
+        with tempfile.TemporaryDirectory() as d,patch.dict(scanner.os.environ,{'SHOPPING_HEALTH_DIR':d,'GITHUB_STEP_SUMMARY':str(Path(d)/'summary')}),patch.object(scanner,'state_path',return_value=Path(d)/'state.json'),patch.object(scanner,'collect',return_value=data),patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',side_effect=scanner.MonitorError('write failure')),patch('sys.argv',['scan']):
+            self.assertEqual(scanner.main(),1)
+            self.assertEqual(scanner.main(),1)
+            self.assertEqual(scanner.read_recovery_state(Path(d)/'state.json'),([item(A)],False))
+            self.assertIn('程式／同步／交付故障',(Path(d)/'summary').read_text())
+    def test_historical_source_exception_is_distinct_from_api_failure(self):
+        with patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',return_value={'page':1,'targets':['x']}),patch.object(scanner,'mainland_history_page',side_effect=scanner.MonitorError('來源異常')):
+            with self.assertRaises(scanner.SourceUnavailable):scanner.run_mainland_history()
+        with patch.object(scanner,'oidc_token',return_value='fake'),patch.object(scanner,'json_request',side_effect=[{'page':1,'targets':['x']},scanner.MonitorError('write failure')]),patch.object(scanner,'mainland_history_page',return_value=([item(A)],False,False)):
+            with self.assertRaises(scanner.MonitorError) as error:scanner.run_mainland_history()
+            self.assertNotIsInstance(error.exception,scanner.SourceUnavailable)
 
 if __name__=='__main__':unittest.main()
