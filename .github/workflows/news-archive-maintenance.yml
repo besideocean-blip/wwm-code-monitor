@@ -1,9 +1,15 @@
 # Independent website archive maintenance; no existing monitor is modified.
-# No push event, no production Discord environment, no webhook, no repo writes.
+# Only archive-specific changes trigger a deployment check; no Discord or repo writes.
 name: Tea news archive maintenance
 on:
   schedule:
     - cron: '21,51 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'news_archive_maintenance.py'
+      - 'test/test_news_archive_maintenance.py'
+      - '.github/workflows/news-archive-maintenance.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,9 +37,10 @@ jobs:
         env:
           ARCHIVE_HEALTH_CHECKPOINT: .cache/news-archive-health/state.json
         run: python news_archive_maintenance.py
-      - name: Preserve incident transitions only
+      - name: Preserve incident transitions and cooldowns only
         if: always() && steps.refresh.outputs.checkpoint_changed == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .cache/news-archive-health/state.json
           key: tea-news-health-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
