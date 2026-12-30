@@ -6,6 +6,10 @@ on:
   push:
     paths:
       - scan_official_news.py
+      - official_dispatch.py
+      - official-dispatch-rules.json
+      - official-dispatch-cases.json
+      - test/test_official_dispatch.py
       - delivery_receipts.py
       - test/test_delivery_receipts.py
       - official-pvp-backfill.json
@@ -58,7 +62,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Test official news routing
-        run: python -m unittest discover -s test -p test_official_news.py
+        run: python -m unittest discover -s test -p "test_official*.py"
       - name: Test durable Discord delivery
         run: python -m unittest discover -s test -p test_delivery_receipts.py
       - name: Scan official news
